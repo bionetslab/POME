@@ -1,6 +1,4 @@
 from pome.gnn_embedding import Embedder, make_deterministic
-from pome.utils import effective_rank, matched_overfit_index
-import math
 import pandas as pd
 import torch
 import os
@@ -477,128 +475,31 @@ def test_informative_na_nonlinear():
     assert embedder._ap >= 0
 
 
-# --- Inductive CV-based epoch tuning -------------------------------------------------
+# --- Inductive mode: fixed training budget -------------------------------------------
 
-def test_inductive_epoch_tuning():
-    # With inductive=True, fit() first runs a sample-holdout CV to pick the epoch count, then
-    # trains on all samples for that many epochs. The epoch cap must be restored afterwards.
-    TYPE_COL = "type"
-    sample_cols = [c for c in example_df.columns if c != TYPE_COL]
-    make_deterministic(42)
-    embedder = Embedder(inductive=True,
-                        epochs=60,
-                        cv_folds=3,
-                        cv_eval_every=10,
-                        cv_patience=2,
-                        na_encoding=NA_ENCODING,
-                        embedding_dimension=DIMENSION,
-                        device=DEVICE)
-    embedder.fit(example_df)
-
-    assert hasattr(embedder, "_optimal_epochs")
-    assert 0 < embedder._optimal_epochs <= 60
-    assert embedder._optimal_epochs % embedder.cv_eval_every == 0
-    assert embedder._max_epochs == 60
-    assert embedder.epochs == 60  # cap restored so the estimator stays re-fittable
-
-    # Fitted embeddings and inductive transform still work.
-    emb_df, var_df, _, _ = embedder.get_embeddings()
-    assert emb_df.shape == (NUM_SAMPLES, DIMENSION)
-    new_embeddings = embedder.transform(example_df[sample_cols[-2:] + [TYPE_COL]])
-    assert new_embeddings.shape == (2, DIMENSION)
+def test_inductive_default_budget():
+    # epochs=None resolves to 2000 with inductive=True and 500 otherwise; an explicit value wins.
+    assert Embedder().num_epochs == 500
+    assert Embedder(inductive=True).num_epochs == 2000
+    assert Embedder(inductive=True, epochs=30).num_epochs == 30
+    assert Embedder(epochs=30).num_epochs == 30
+    with pytest.raises(ValueError):
+        Embedder(epochs=0)
 
 
-def test_inductive_epoch_tuning_deterministic():
-    # Same seed + cv_seed => identical selected epoch count.
-    results = []
-    for _ in range(2):
+def test_inductive_trains_fixed_budget_without_stopping():
+    # inductive=True only changes the default budget: with the same epochs and seed it trains
+    # exactly like a plain fit, and transform() works on the result.
+    def fit(**kw):
         make_deterministic(42)
-        embedder = Embedder(inductive=True,
-                            epochs=40,
-                            cv_folds=3,
-                            cv_eval_every=10,
-                            cv_patience=2,
-                            na_encoding=NA_ENCODING,
-                            embedding_dimension=DIMENSION,
-                            device=DEVICE)
-        embedder.fit(example_df)
-        results.append(embedder._optimal_epochs)
-    assert results[0] == results[1]
-
-
-def test_inductive_off_unchanged():
-    # Default (inductive=False) must not run CV nor set the tuning attributes.
-    embedder = Embedder(epochs=20,
-                        na_encoding=NA_ENCODING,
-                        embedding_dimension=DIMENSION,
-                        device=DEVICE)
-    embedder.fit(example_df)
-    assert not hasattr(embedder, "_optimal_epochs")
-    assert embedder.epochs == 20
-
-
-def test_inductive_too_few_folds_fallback():
-    # More folds than samples => CV is infeasible; fit() falls back to the fixed epoch count.
-    embedder = Embedder(inductive=True,
-                        epochs=15,
-                        cv_folds=NUM_SAMPLES + 5,
-                        na_encoding=NA_ENCODING,
-                        embedding_dimension=DIMENSION,
-                        device=DEVICE)
-    embedder.fit(example_df)
-    assert embedder._optimal_epochs == 15
-    assert embedder.epochs == 15
-
-
-# --- Label-free effective-rank metric (matched-gap stopping signal) ------------------
-
-def test_effective_rank():
-    # Identity uses all dimensions -> effective rank == n; a rank-1 (collapsed) matrix -> ~1.
-    assert abs(effective_rank(torch.eye(8)) - 8.0) < 1e-3
-    collapsed = torch.arange(1.0, 9.0).reshape(-1, 1) @ torch.ones(1, 8)  # every row colinear
-    assert effective_rank(collapsed) < 1.5
-    assert math.isnan(effective_rank(torch.ones(1, 8)))  # < 2 usable rows
-
-
-def test_matched_overfit_index():
-    gen = torch.Generator().manual_seed(0)
-    Z = torch.randn(6, 8)
-    # Identical matrices -> zero gap.
-    assert abs(matched_overfit_index(Z, Z, n_draws=5, generator=gen)) < 1e-6
-    # Train richer (full rank) than val (collapsed) -> positive gap.
-    full = torch.eye(8)
-    collapsed = torch.arange(1.0, 9.0).reshape(-1, 1) @ torch.ones(1, 8)
-    assert matched_overfit_index(full, collapsed, n_draws=5, generator=gen) > 0
-    # Fewer than two usable rows -> nan.
-    assert math.isnan(matched_overfit_index(torch.ones(1, 8), Z, n_draws=5, generator=gen))
-
-
-def test_inductive_matched_gap():
-    # Inductive CV driven by the matched-gap criterion, with explicit tuning params: it runs,
-    # selects a valid epoch budget (onset epoch, a multiple of cv_eval_every, or the full cap),
-    # restores the cap, and leaves inductive transform working.
-    TYPE_COL = "type"
-    sample_cols = [c for c in example_df.columns if c != TYPE_COL]
-    make_deterministic(42)
-    embedder = Embedder(inductive=True,
-                        epochs=60,
-                        cv_folds=3,
-                        cv_eval_every=10,
-                        cv_patience=2,
-                        overfit_tol=0.05,
-                        gap_draws=5,
-                        na_encoding=NA_ENCODING,
-                        embedding_dimension=DIMENSION,
-                        device=DEVICE)
-    embedder.fit(example_df)
-
-    assert embedder.overfit_tol == 0.05 and embedder.gap_draws == 5
-    assert 0 < embedder._optimal_epochs <= 60
-    assert embedder._optimal_epochs % embedder.cv_eval_every == 0
-    assert embedder._max_epochs == 60
-    assert embedder.epochs == 60  # cap restored
-
-    new_embeddings = embedder.transform(example_df[sample_cols[-2:] + [TYPE_COL]])
+        e = Embedder(epochs=20, na_encoding=NA_ENCODING, embedding_dimension=DIMENSION,
+                     device=DEVICE, **kw)
+        e.fit(example_df)
+        return e
+    ind, plain = fit(inductive=True), fit()
+    assert ind.epochs == 20 and not hasattr(ind, "_optimal_epochs")
+    assert np.array_equal(ind.get_embeddings()[0].to_numpy(), plain.get_embeddings()[0].to_numpy())
+    new_embeddings = ind.transform(example_df[SAMPLE_COLS[-2:] + ["type"]])
     assert new_embeddings.shape == (2, DIMENSION)
 
 
@@ -715,9 +616,9 @@ def test_all_negatives_fit_is_reproducible_and_supports_inductive():
         return e
     a, b = fit(), fit()
     assert np.allclose(a.get_embeddings()[0].to_numpy(), b.get_embeddings()[0].to_numpy())
-    ind = fit(inductive=True, cv_folds=2, cv_eval_every=10)
-    assert 10 <= ind._optimal_epochs <= 30
+    ind = fit(inductive=True)
     assert ind.get_embeddings()[0].shape == (NUM_SAMPLES, DIMENSION)
+    assert ind.transform(example_df[SAMPLE_COLS[:2] + ["type"]]).shape == (2, DIMENSION)
 
 
 def test_spectral_init_validated_and_deterministic():
@@ -745,7 +646,7 @@ def test_spectral_init_validated_and_deterministic():
 def test_spectral_init_fit_and_transform():
     make_deterministic(0)
     e = Embedder(epochs=30, na_encoding=NA_ENCODING, embedding_dimension=DIMENSION,
-                 device=DEVICE, inductive=True, cv_folds=2, cv_eval_every=10)
+                 device=DEVICE, inductive=True)
     e.fit(example_df)
     emb = e.get_embeddings()[0]
     assert emb.shape == (NUM_SAMPLES, DIMENSION) and np.isfinite(emb.to_numpy()).all()
@@ -828,11 +729,10 @@ def test_gram_anchor_pulls_output_geometry_to_spectral_reference():
     assert discrepancy(10.0) < discrepancy(0.0)
 
 
-def test_gram_anchor_with_inductive_cv_and_transform():
+def test_gram_anchor_with_inductive_transform():
     make_deterministic(0)
     e = Embedder(epochs=30, na_encoding=NA_ENCODING, embedding_dimension=DIMENSION,
-                 device=DEVICE, gram_anchor_weight=1.0, inductive=True, cv_folds=2,
-                 cv_eval_every=10)
+                 device=DEVICE, gram_anchor_weight=1.0, inductive=True)
     e.fit(example_df)
     assert np.isfinite(e.get_embeddings()[0].to_numpy()).all()
     assert e.transform(example_df[SAMPLE_COLS[:2] + ["type"]]).shape == (2, DIMENSION)
@@ -877,7 +777,7 @@ def test_gram_reference_components_selects_top_k():
     make_deterministic(0)
     e = Embedder(epochs=20, na_encoding=NA_ENCODING, embedding_dimension=DIMENSION, device=DEVICE,
                  gram_anchor_weight=10.0,
-                 gram_reference_components=2, inductive=True, cv_folds=2, cv_eval_every=10)
+                 gram_reference_components=2, inductive=True)
     e.fit(example_df)
     g = e._graph_data
     ref = e.model.gram_reference.cpu()

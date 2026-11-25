@@ -8,10 +8,9 @@ import pandas as pd
 import numpy as np
 from torch_geometric.seed import seed_everything
 from sklearn.base import BaseEstimator, ClassifierMixin
-from sklearn.model_selection import KFold
 import joblib
 from pome.models import GraphAutoencoder, ValueRegressor
-from pome.utils import spectral_encoding_table, spectral_sample_embedding, gram_discrepancy, compute_roc, matched_overfit_index, repeat_pad_to_max_cols, bin_column_non_linear, bin_column_with_na_adjusted, signed_power_bins, get_zscore_bins
+from pome.utils import spectral_encoding_table, spectral_sample_embedding, gram_discrepancy, compute_roc, repeat_pad_to_max_cols, bin_column_non_linear, bin_column_with_na_adjusted, signed_power_bins, get_zscore_bins
 
 def make_deterministic(seed=42):
     # 1. Basic seeding
@@ -32,7 +31,7 @@ class Embedder(BaseEstimator, ClassifierMixin):
                  embedding_dimension=32,
                  lr = 0.01,
                  bins_per_continuous=15,
-                 epochs=500,
+                 epochs=None,
                  device="cpu",
                  layer_type="GAT",
                  type_column : str = "type",
@@ -54,15 +53,12 @@ class Embedder(BaseEstimator, ClassifierMixin):
                  gram_anchor_weight : float = 10.0,
                  gram_reference_components : int = 8,
                  inductive : bool = False,
-                 cv_folds : int = 3,
-                 cv_eval_every : int = 10,
-                 cv_patience : int = 3,
-                 cv_seed : int = 42,
-                 overfit_tol : float = 0.05,
-                 gap_draws : int = 10,
                  ):
         self.embedding_dimension=embedding_dimension
         self.bins_per_continuous=bins_per_continuous
+        # Training budget. None (default) = 500 epochs, or 2000 with inductive=True (see below).
+        if epochs is not None and not (isinstance(epochs, (int, np.integer)) and epochs >= 1):
+            raise ValueError("epochs must be None or an int >= 1.")
         self.epochs = epochs
         self.device = device
         self.lr = lr
@@ -97,9 +93,7 @@ class Embedder(BaseEstimator, ClassifierMixin):
         # Learning-rate schedule of the GNN training. "cosine" (default since 1.3) / "linear":
         # decay from `lr` to 0 over the trained epochs, so the parameters settle instead of ending
         # at a random point of the optimizer's noise ball. "constant" (POME <= 1.2): Adam at `lr`
-        # for all epochs. Applies to the final training run only; the inductive epoch-tuning CV always uses
-        # a constant lr, since its folds run to the cap and their stopping epoch is not known in
-        # advance.
+        # for all epochs.
         if lr_schedule not in ("constant", "cosine", "linear"):
             raise ValueError("lr_schedule must be 'constant', 'cosine' or 'linear'.")
         self.lr_schedule = lr_schedule
@@ -142,22 +136,20 @@ class Embedder(BaseEstimator, ClassifierMixin):
             raise ValueError("gram_reference_components must be None or an int >= 1.")
         self.gram_reference_components = (None if gram_reference_components is None
                                           else int(gram_reference_components))
-        # Inductive epoch tuning: when enabled, fit() first runs a sample-holdout CV to pick the
-        # number of epochs that best generalizes to unseen samples, then trains on all samples for
-        # that many epochs. The stopping signal is the label-free sample-matched, ceiling-normalized
-        # train-vs-held-out RankMe gap (`matched_overfit_index`): every `cv_eval_every` epochs each
-        # fold's overfitting index is measured, and training stops at the epoch where the mean index
-        # first rises `overfit_tol` above its running minimum (confirmed over `cv_patience` checks) --
-        # the onset of the encoder overfitting the training graph. If it never widens, the full
-        # `epochs` budget is used. `gap_draws` is the subsampling count for the sample-matching;
-        # `cv_seed` seeds both the fold split and the (reproducible) subsampling RNG.
+        # Inductive use (embedding unseen samples with transform()): trains for a fixed budget of
+        # `epochs`, by default 2000 instead of 500. No early stopping: in a validation against
+        # downstream linear probing of unseen samples, every label-free stopping rule tested
+        # (sample-holdout CV on a train-vs-held-out RankMe gap, held-out link loss / AUC) selected
+        # shorter training with lower downstream performance than the full budget. transform()
+        # works after any fit; the flag only sets the default budget.
         self.inductive = inductive
-        self.cv_folds = cv_folds
-        self.cv_eval_every = cv_eval_every
-        self.cv_patience = cv_patience
-        self.cv_seed = cv_seed
-        self.overfit_tol = overfit_tol
-        self.gap_draws = gap_draws
+
+    @property
+    def num_epochs(self):
+        """Number of training epochs fit() runs: `epochs`, or its default (2000 if inductive else 500)."""
+        if self.epochs is not None:
+            return int(self.epochs)
+        return 2000 if self.inductive else 500
 
     def fit(self, X, y=None):
         """Sklearn-based fit method for given tabular df.
@@ -171,20 +163,6 @@ class Embedder(BaseEstimator, ClassifierMixin):
         """
         # Translate input data into graph based format.
         input_data = X.copy()
-
-        # For inductive use, first tune the number of training epochs via sample-holdout CV so the
-        # model generalizes to unseen samples instead of overfitting the graph. The global torch RNG
-        # is saved/restored around the CV so the subsequent full-data training is bit-identical to a
-        # fixed-epoch fit (only the epoch count changes).
-        cap = self.epochs
-        if self.inductive:
-            rng_state = torch.get_rng_state()
-            try:
-                self._optimal_epochs = self._tune_epochs_via_cv(input_data)
-            finally:
-                torch.set_rng_state(rng_state)
-            self._max_epochs = cap
-            self.epochs = self._optimal_epochs
 
         discrete_data, graph_data, _, sample_node_dict, value_node_dict, var_value_dict, neg_edges_per_pair, variable_names, variable_embedding_ids, cont_bin_names, cont_bin_embedding_ids, bin_stats = self.data_to_graph(
                           input_data,
@@ -224,9 +202,6 @@ class Embedder(BaseEstimator, ClassifierMixin):
 
         if self.enable_imputation and self._cont_vars:
             self._fit_value_regressor()
-        # Restore the epoch cap so the estimator stays re-fittable (inductive tuning temporarily
-        # lowered self.epochs to the CV-selected value for the training run above).
-        self.epochs = cap
 
         return self
     
@@ -687,9 +662,8 @@ class Embedder(BaseEstimator, ClassifierMixin):
 
         Builds the augmented input feature matrix (frozen training-node embeddings, i.e.
         component_1 + component_2, followed by a zero self-loop feature per new sample), appends the
-        directed value_node -> new_sample edges, and runs the frozen encoder. Shared by transform()
-        (which slices off the new-sample rows) and the inductive-CV validation (which scores links by
-        node index against the full latent matrix).
+        directed value_node -> new_sample edges, and runs the frozen encoder. Used by transform(),
+        which slices off the new-sample rows.
 
         Returns:
             (latent, num_existing_nodes): latent embeddings for every node in the augmented graph
@@ -715,214 +689,6 @@ class Embedder(BaseEstimator, ClassifierMixin):
         latent = self._frozen_encode(augmented_embeds, augmented_edge_index)
         return latent, num_existing_nodes
 
-    def _tune_epochs_via_cv(self, input_data):
-        """Pick the number of training epochs that best generalizes to unseen samples.
-
-        Runs a K-fold CV that holds out whole samples. All folds are trained in lockstep; every
-        ``cv_eval_every`` epochs each fold's held-out samples are injected inductively (exactly like
-        transform()) and its sample-matched, ceiling-normalized train-vs-held-out RankMe gap
-        (``matched_overfit_index``) is measured. This label-free index is ~0 while the representation
-        generalizes and rises when the encoder starts overfitting the training graph. Training stops
-        at the epoch where the mean index first rises ``overfit_tol`` above its running minimum
-        (confirmed over ``cv_patience`` consecutive checks) -- the onset of overfitting -- and that
-        onset epoch is returned. If the gap never widens, the full ``self.epochs`` budget is returned.
-
-        Args:
-            input_data (pd.DataFrame): full training table (rows=variables, columns=samples + type).
-
-        Returns:
-            int: the CV-selected number of epochs (falls back to self.epochs when CV is infeasible
-                 or when no overfitting onset is detected).
-        """
-        sample_cols = [c for c in input_data.columns if c != self.type_column]
-        n = len(sample_cols)
-        if self.cv_folds < 2 or n < self.cv_folds:
-            print(f"[inductive] Not enough samples ({n}) for {self.cv_folds}-fold CV; "
-                  f"falling back to fixed epochs={self.epochs}.")
-            return self.epochs
-
-        kf = KFold(n_splits=self.cv_folds, shuffle=True, random_state=self.cv_seed)
-        contexts = []
-        for fold_idx, (train_idx, val_idx) in enumerate(kf.split(sample_cols)):
-            train_df = input_data[[sample_cols[i] for i in train_idx] + [self.type_column]]
-            val_df = input_data[[sample_cols[i] for i in val_idx] + [self.type_column]]
-            ctx = self._build_cv_fold(train_df, val_df, fold_idx)
-            if ctx is not None:
-                contexts.append(ctx)
-
-        if len(contexts) < 2:
-            print(f"[inductive] Only {len(contexts)} usable CV fold(s); "
-                  f"falling back to fixed epochs={self.epochs}.")
-            return self.epochs
-
-        # Reproducible CPU RNG for the sample-matching subsampling (independent of the
-        # global torch stream, which fit() saves/restores around the whole CV).
-        self._cv_generator = torch.Generator().manual_seed(self.cv_seed)
-
-        # Onset detection on the mean matched-gap index: track its running minimum while it stays
-        # low, and stop once it rises `overfit_tol` above that minimum for `cv_patience` consecutive
-        # checks, returning the epoch of the first such crossing.
-        run_min = float("inf")
-        onset_epoch, wait = None, 0
-        for e in range(self.epochs):
-            for ctx in contexts:
-                self._train_epoch(
-                    ctx["model"], ctx["optimizer"], ctx["graph_data"],
-                    ctx["train_tensors"], e)
-
-            if (e + 1) % self.cv_eval_every == 0:
-                gaps = [self._cv_overfit_index_fold(ctx) for ctx in contexts]
-                gaps = [g for g in gaps if g is not None and np.isfinite(g)]
-                if not gaps:
-                    continue
-                mean_gap = float(np.mean(gaps))
-                print(f"[inductive] epoch {e+1}: mean overfit index = {mean_gap:.4f} "
-                      f"(running min {run_min:.4f})")
-                if mean_gap <= run_min + self.overfit_tol:
-                    # Still within tolerance of the best-so-far: no overfitting yet.
-                    run_min = min(run_min, mean_gap)
-                    onset_epoch, wait = None, 0
-                else:
-                    # Above tolerance: candidate overfitting onset.
-                    if onset_epoch is None:
-                        onset_epoch = e + 1
-                    wait += 1
-                    if wait >= self.cv_patience:
-                        print(f"[inductive] overfitting onset confirmed; "
-                              f"selecting epochs={onset_epoch}.")
-                        return max(onset_epoch, self.cv_eval_every)
-
-        print(f"[inductive] no overfitting onset detected; "
-              f"selecting full budget epochs={self.epochs}.")
-        return self.epochs
-
-    def _build_cv_fold(self, train_df, val_df, fold_idx):
-        """Set up one CV fold: train-graph, model, training tensors, and held-out validation edges.
-
-        Uses a throwaway Embedder so the existing inductive helpers (bin mapping, value-node lookup,
-        directed injection, frozen encoding) can be reused without mutating ``self``.
-
-        Returns:
-            dict | None: fold context, or None if the fold has no trainable negatives.
-        """
-        fold = Embedder(
-            embedding_dimension=self.embedding_dimension,
-            lr=self.lr,
-            bins_per_continuous=self.bins_per_continuous,
-            epochs=self.epochs,
-            device=self.device,
-            layer_type=self.layer_type,
-            type_column=self.type_column,
-            na_encoding=self.non_informative_na,
-            informative_nas=self.informative_nas,
-            discretization_type=self.discretization_type,
-            negatives=self.negatives,
-            variable_anchor_weight=self.variable_anchor_weight,
-            gram_anchor_weight=self.gram_anchor_weight,
-            gram_reference_components=self.gram_reference_components,
-            inductive=False,
-        )
-
-        (_discrete, graph_data, _num_vars, _sample_node_dict, value_node_dict, var_value_dict,
-         neg_edges_per_pair, variable_names, variable_embedding_ids, _cont_bin_names,
-         cont_bin_embedding_ids, bin_stats) = fold.data_to_graph(
-            train_df, dtype_col=self.type_column,
-            ignore_na=self.non_informative_na, keep_na=self.informative_nas)
-
-        if not any(v.numel() > 0 for v in neg_edges_per_pair.values()):
-            return None
-
-        # Populate the attributes the inductive helpers read.
-        fold._value_node_dict = value_node_dict
-        fold._bin_stats = bin_stats
-        fold._cont_vars = set(train_df.index[train_df[self.type_column].isin(['numerical', 'cont'])])
-        fold._variable_names = variable_names
-
-        # Build the fold model (mirrors compute_node_embeddings).
-        num_embeddings = int(torch.max(graph_data.node_to_embeddings)) + 1
-        graph_data = graph_data.to(self.device)
-        variable_embedding_ids = variable_embedding_ids.to(self.device)
-        cont_bin_embedding_ids = cont_bin_embedding_ids.to(self.device)
-        fold.model = GraphAutoencoder(
-            num_embeddings=num_embeddings,
-            embedding_dim=self.embedding_dimension,
-            encoder_layer=self.layer_type,
-            node_to_embeddings_index=graph_data.node_to_embeddings,
-            variable_embeddings_ids=variable_embedding_ids,
-            bin_embedding_ids=cont_bin_embedding_ids).to(self.device)
-        self._initialize_encodings(fold.model, graph_data)
-        fold._graph_data = graph_data
-        optimizer = torch.optim.Adam(fold.model.parameters(), lr=self.lr)
-
-        # Pre-sample negatives from a fold-local RNG so CV does not disturb the global RNG stream.
-        generator = torch.Generator(device=self.device)
-        generator.manual_seed(self.cv_seed + fold_idx)
-        train_tensors = self._prepare_training_tensors(
-            neg_edges_per_pair, graph_data, self.epochs, generator=generator)
-
-        # Precompute held-out validation edges against the fold's value vocabulary. Offsets must match
-        # _augmented_edge_index / _inductive_forward, so keep the full pairs list (including edgeless
-        # val samples, which simply contribute no edges).
-        val_samples = [c for c in val_df.columns if c != self.type_column]
-        val_data = val_df.drop(columns=[self.type_column])
-        pairs_per_sample = [fold._sample_value_node_pairs(val_data, s) for s in val_samples]
-
-        num_existing_nodes = graph_data.num_nodes
-        pos_src, pos_dst, neg_src, neg_dst = [], [], [], []
-        for offset, pairs in enumerate(pairs_per_sample):
-            val_node = num_existing_nodes + offset
-            for var, value_node in pairs:
-                pos_src.append(val_node)
-                pos_dst.append(value_node)
-                # Negatives: the other observed, non-NA values this variable can take.
-                for value_label, is_not_na in var_value_dict[var]:
-                    if not is_not_na:
-                        continue
-                    cand = value_node_dict[value_label]
-                    if cand == value_node:
-                        continue
-                    neg_src.append(val_node)
-                    neg_dst.append(cand)
-
-        pos_edge_index = torch.tensor([pos_src, pos_dst], dtype=torch.long, device=self.device)
-        neg_edge_index = torch.tensor([neg_src, neg_dst], dtype=torch.long, device=self.device)
-
-        return {
-            "fold": fold,
-            "model": fold.model,
-            "optimizer": optimizer,
-            "graph_data": graph_data,
-            "train_tensors": train_tensors,
-            "pairs_per_sample": pairs_per_sample,
-            "pos_edge_index": pos_edge_index,
-            "neg_edge_index": neg_edge_index,
-        }
-
-    def _cv_overfit_index_fold(self, ctx):
-        """Return one fold's sample-matched, ceiling-normalized train-vs-held-out RankMe gap.
-
-        Extracts the fold's transductive TRAIN sample embeddings and its held-out samples' INDUCTIVE
-        embeddings (both in the same L2-normalized latent space) at the current model state, and
-        feeds them to ``matched_overfit_index``. Returns None when there are no held-out samples.
-        """
-        fold = ctx["fold"]
-        if not ctx["pairs_per_sample"]:
-            return None
-
-        fold.model.eval()
-        with torch.no_grad():
-            # Held-out (inductive) sample embeddings: rows after the training nodes.
-            latent, num_existing_nodes = fold._inductive_forward(ctx["pairs_per_sample"])
-            val_emb = latent[num_existing_nodes:]
-            # Fold-train sample embeddings: training sample nodes are rows 0..num_samples-1
-            # (column order of the fold's train_df; see data_to_graph).
-            node_emb, _, _ = fold.model.get_embeddings(ctx["graph_data"].edge_index)
-            train_emb = node_emb[:ctx["graph_data"].num_samples]
-        fold.model.train()
-
-        return matched_overfit_index(
-            train_emb, val_emb, n_draws=self.gap_draws, generator=self._cv_generator)
-
     def _move_self_tensors(self, device):
         """Move all tensor-like attributes of self to given device."""
         for name, value in self.__dict__.items():
@@ -932,9 +698,8 @@ class Embedder(BaseEstimator, ClassifierMixin):
     def _prepare_training_tensors(self, neg_edges_per_pair, graph_data, num_epochs, generator=None):
         """Build the negative-edge pool, pre-sampled negative indices, and BCE labels for training.
 
-        Shared by train_gnn (full training) and the inductive-CV fold loop. Moves graph tensors onto
-        self.device in place. When `generator` is given, negative index sampling draws from it instead
-        of the global RNG (used by CV to stay reproducible and not disturb the final training's RNG).
+        Used by train_gnn. Moves graph tensors onto self.device in place. When `generator` is given,
+        negative index sampling draws from it instead of the global RNG.
 
         With ``negatives="sampled"`` one negative per positive pair is drawn per epoch (indices
         pre-sampled for all epochs). With ``negatives="all"`` every alternative value of each pair is
@@ -1059,11 +824,11 @@ class Embedder(BaseEstimator, ClassifierMixin):
 
     def train_gnn(self, autoencoder, optimizer, graph_data):
         tensors = self._prepare_training_tensors(
-            self._neg_edges_per_pair, graph_data, self.epochs)
-        scheduler = self._make_lr_scheduler(optimizer, self.epochs)
+            self._neg_edges_per_pair, graph_data, self.num_epochs)
+        scheduler = self._make_lr_scheduler(optimizer, self.num_epochs)
 
         # Inside your training loop:
-        for epoch in range(self.epochs):
+        for epoch in range(self.num_epochs):
 
             loss = self._train_epoch(autoencoder, optimizer, graph_data, tensors, epoch)
             if scheduler is not None:

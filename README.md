@@ -57,12 +57,12 @@ if __name__ == "__main__":
 ```
 
 ## Embedding unseen samples
-Once fitted, POME can embed new samples that were not part of the training data using the frozen trained encoder, without any retraining. When new samples are the goal, `inductive=True` additionally replaces the fixed epoch budget by a cross-validated one that is selected to generalize to unseen samples:
+Once fitted, POME can embed new samples that were not part of the training data using the frozen trained encoder, without any retraining. When new samples are the goal, set `inductive=True`, which raises the default training budget from 500 to 2,000 epochs:
 ```python
 from pome import Embedder, make_deterministic
 
-embedder = Embedder(epochs=500, na_encoding=-99.0, embedding_dimension=16, inductive=True)
-embedder.fit(train_df)                        # CV-tuned epoch count, stored in _optimal_epochs
+embedder = Embedder(na_encoding=-99.0, embedding_dimension=16, inductive=True)
+embedder.fit(train_df)                        # trains for the full budget (2,000 epochs)
 new_embeddings = embedder.transform(test_df)  # frozen encoder, no retraining
 ```
 
@@ -72,7 +72,7 @@ POME's Embedder class allows for the specification of the following parameters:
 
 ### Core
 - `embedding_dimension : int = 32`: Specifies the number of dimensions of the sample & variable embeddings learned by POME.
-- `epochs : int = 500`: Sets the number of epochs that POME is supposed to be trained.
+- `epochs : int = None`: Number of training epochs. `None` uses the default budget: 500, or 2,000 with `inductive=True`.
 - `device : str = "cpu"`: Specifies whether to train on CPU ("cpu") or GPU ("cuda").
 
 ### Training stability
@@ -92,9 +92,9 @@ POME trains so that repeated runs (different seeds) yield nearly identical embed
 ### Imputation
 - `enable_imputation : bool = False`: Set this to true if you want to use POME for imputation after training. It has to be set at construction time.
 
-### Inductive epoch tuning
-With `inductive=True`, `fit()` does not train for a fixed number of epochs. It first runs a cross-validation that holds out whole samples and picks the epoch count that best generalizes to unseen ones, using a label-free train-vs-held-out effective-rank gap as the stopping signal. The selected value is stored in `_optimal_epochs`, while `epochs` serves as the upper cap and is restored after fitting.
-- `inductive : bool = False`: Enables the CV-based epoch selection.
+### Inductive mode
+`transform()` works after any fit. Training always runs for the full epoch budget; there is no early stopping, because label-free stopping rules (sample-holdout cross-validation on a train-vs-held-out effective-rank gap or on the held-out link-prediction loss) stopped earlier than the full budget and lowered the downstream (linear-probing) performance on unseen samples.
+- `inductive : bool = False`: Use the inductive default budget of 2,000 epochs (when `epochs` is not set).
 
 ### Checkpointing & monitoring
 All of these are disabled by default and add no cost to the training loop when unused.
