@@ -9,6 +9,7 @@ import numpy as np
 from torch_geometric.seed import seed_everything
 from sklearn.base import BaseEstimator, ClassifierMixin
 from sklearn.model_selection import KFold
+from sklearn.metrics import roc_auc_score
 import joblib
 from pome.models import GraphAutoencoder, ValueRegressor
 from pome.utils import EarlyStopping, spectral_encoding_table, spectral_sample_embedding, gram_discrepancy, compute_roc, repeat_pad_to_max_cols, bin_column_non_linear, bin_column_with_na_adjusted, signed_power_bins, get_zscore_bins
@@ -58,9 +59,9 @@ class Embedder(BaseEstimator, ClassifierMixin):
                  cv_folds : int = 3,
                  cv_eval_every : int = 10,
                  cv_seed : int = 42,
-                 stopping_tol : float = 0.02,
-                 stopping_patience : int = 2,
-                 stopping_smoothing : float = 0.1,
+                 stopping_tol : float = 0.01,
+                 stopping_patience : int = 3,
+                 stopping_smoothing : float = 0.3,
                  ):
         self.embedding_dimension=embedding_dimension
         self.bins_per_continuous=bins_per_continuous
@@ -148,15 +149,16 @@ class Embedder(BaseEstimator, ClassifierMixin):
         # 2000 instead of 500, and with `early_stopping` (default) fit() first selects the number of
         # training epochs by a sample-holdout CV: `cv_folds` folds hold out whole samples and are
         # trained in lockstep (constant lr); every `cv_eval_every` epochs the held-out samples are
-        # embedded inductively (exactly like transform()) and their link-prediction loss (BCE of
-        # their observed values vs. all alternative values of the same variable) is averaged over
-        # the folds. Classical early stopping on this loss, smoothed by a causal exponential moving
+        # embedded inductively (exactly like transform()) and their link-prediction ROC-AUC (their
+        # observed values vs. all alternative values of the same variable) is averaged over the
+        # folds. Classical early stopping on this AUC, smoothed by a causal exponential moving
         # average (weight `stopping_smoothing` on the newest check), stops after
-        # `stopping_patience` checks without a relative improvement of `stopping_tol`, and the
-        # epoch of the best smoothed loss is selected. The final model is then trained on all
+        # `stopping_patience` checks without an (absolute) improvement of more than `stopping_tol`,
+        # and the epoch of the best smoothed AUC is selected. The final model is then trained on all
         # samples for that many epochs (lr schedule over the selected epochs). The rule and its
         # defaults were chosen by the downstream linear-probing regret of unseen samples (3 datasets,
-        # 10 splits) among label-free criteria. transform() works after any fit.
+        # embedding sizes 16/32/64, 10 splits) among label-free criteria. transform() works after
+        # any fit.
         self.inductive = inductive
         if not (isinstance(cv_folds, (int, np.integer)) and cv_folds >= 2):
             raise ValueError("cv_folds must be an int >= 2.")
@@ -203,7 +205,7 @@ class Embedder(BaseEstimator, ClassifierMixin):
         input_data = X.copy()
 
         # For inductive use, first select the number of training epochs by sample-holdout CV with
-        # early stopping on the held-out link loss. The global torch RNG is saved/restored around
+        # early stopping on the held-out link AUC. The global torch RNG is saved/restored around
         # the CV, so the final training is bit-identical to a fit with that fixed epoch count.
         self._selected_epochs = None
         if self.inductive and self.early_stopping:
@@ -743,9 +745,9 @@ class Embedder(BaseEstimator, ClassifierMixin):
         """Select the number of training epochs by sample-holdout CV with early stopping.
 
         The `cv_folds` folds are trained in lockstep for at most `max_epochs` epochs; every
-        `cv_eval_every` epochs the fold-mean held-out link loss is fed to an ``EarlyStopping`` rule
-        (see __init__). The trace of checks is kept in ``self._cv_trace`` (columns epoch, val_loss,
-        val_loss_smoothed).
+        `cv_eval_every` epochs the fold-mean held-out link AUC is fed to an ``EarlyStopping`` rule
+        (see __init__). The trace of checks is kept in ``self._cv_trace`` (columns epoch, val_auc,
+        val_auc_smoothed).
 
         Returns:
             int: the selected number of epochs (at least `cv_eval_every`; the full budget when the
@@ -780,13 +782,13 @@ class Embedder(BaseEstimator, ClassifierMixin):
                                   ctx["train_tensors"], e)
             if (e + 1) % self.cv_eval_every:
                 continue
-            losses = [self._cv_val_loss(ctx) for ctx in contexts]
-            losses = [v for v in losses if np.isfinite(v)]
-            if not losses:
+            aucs = [self._cv_val_auc(ctx) for ctx in contexts]
+            aucs = [v for v in aucs if np.isfinite(v)]
+            if not aucs:
                 continue
-            stopped = rule.update(e + 1, float(np.mean(losses)))
-            rows.append(dict(epoch=e + 1, val_loss=float(np.mean(losses)),
-                             val_loss_smoothed=rule.smoothed))
+            stopped = rule.update(e + 1, float(np.mean(aucs)))
+            rows.append(dict(epoch=e + 1, val_auc=float(np.mean(aucs)),
+                             val_auc_smoothed=rule.smoothed))
             if stopped:
                 break
         self._cv_trace = pd.DataFrame(rows)
@@ -867,7 +869,7 @@ class Embedder(BaseEstimator, ClassifierMixin):
         pairs_per_sample = [fold._sample_value_node_pairs(val_data, s) for s in val_samples]
 
         num_existing_nodes = graph_data.num_nodes
-        pos_src, pos_dst, neg_src, neg_dst, neg_weight = [], [], [], [], []
+        pos_src, pos_dst, neg_src, neg_dst = [], [], [], []
         for offset, pairs in enumerate(pairs_per_sample):
             val_node = num_existing_nodes + offset
             for var, value_node in pairs:
@@ -880,7 +882,6 @@ class Embedder(BaseEstimator, ClassifierMixin):
                 for cand in cands:
                     neg_src.append(val_node)
                     neg_dst.append(cand)
-                    neg_weight.append(1.0 / len(cands))
 
         return {
             "fold": fold,
@@ -891,18 +892,16 @@ class Embedder(BaseEstimator, ClassifierMixin):
             "pairs_per_sample": pairs_per_sample,
             "pos_edge_index": torch.tensor([pos_src, pos_dst], dtype=torch.long, device=self.device),
             "neg_edge_index": torch.tensor([neg_src, neg_dst], dtype=torch.long, device=self.device),
-            "neg_weight": torch.tensor(neg_weight, dtype=torch.float32, device=self.device),
         }
 
-    def _cv_val_loss(self, ctx):
-        """Held-out link loss of one CV fold at the current model state.
+    def _cv_val_auc(self, ctx):
+        """Held-out link AUC of one CV fold at the current model state.
 
-        The fold's held-out samples are embedded inductively (exactly like transform()); the loss is
-        the BCE of their observed values (positives) vs. all alternative values of the same variable
-        (negatives, each pair's alternatives weighted 1/#alternatives, as the "all" negatives of the
-        training loss). NaN if the fold has no held-out links.
+        The fold's held-out samples are embedded inductively (exactly like transform()); the AUC is
+        the ROC-AUC of the decoder's link probabilities of their observed values (positives) vs. all
+        alternative values of the same variable (negatives). NaN if the fold has no held-out links.
         """
-        pos, neg, w = ctx["pos_edge_index"], ctx["neg_edge_index"], ctx["neg_weight"]
+        pos, neg = ctx["pos_edge_index"], ctx["neg_edge_index"]
         if not ctx["pairs_per_sample"] or pos.numel() == 0 or neg.numel() == 0:
             return float("nan")
         fold = ctx["fold"]
@@ -911,10 +910,10 @@ class Embedder(BaseEstimator, ClassifierMixin):
             latent, _ = fold._inductive_forward(ctx["pairs_per_sample"])
             p_pos = fold.model.decoder(latent, pos).reshape(-1).clamp(1e-7, 1 - 1e-7)
             p_neg = fold.model.decoder(latent, neg).reshape(-1).clamp(1e-7, 1 - 1e-7)
-            bce = (-torch.log(p_pos).sum() - (w * torch.log1p(-p_neg)).sum()) / (
-                pos.size(1) + w.sum())
         fold.model.train()
-        return float(bce)
+        scores = torch.cat([p_pos, p_neg]).cpu().numpy()
+        labels = np.r_[np.ones(p_pos.numel()), np.zeros(p_neg.numel())]
+        return float(roc_auc_score(labels, scores))
 
     def _move_self_tensors(self, device):
         """Move all tensor-like attributes of self to given device."""

@@ -493,20 +493,28 @@ def test_inductive_default_budget():
 
 def test_early_stopping_rule():
     from pome.utils import EarlyStopping
-    # Smoothing 1 = raw signal: improves until epoch 30, then 2 checks without a 2 % improvement.
-    rule = EarlyStopping(tol=0.02, patience=2, smoothing=1.0)
-    stops = [rule.update(e, v) for e, v in zip([10, 20, 30, 40, 50, 60], [1.0, 0.9, 0.8, 0.79, 0.85, 0.5])]
-    assert stops == [False, False, False, False, True, True]
+    # Smoothing 1 = raw signal. Default mode "max", absolute tol: improves until epoch 30 (0.8),
+    # 0.805 is not more than 0.01 better, then 2 more checks without improvement -> stop.
+    rule = EarlyStopping(tol=0.01, patience=3, smoothing=1.0)
+    stops = [rule.update(e, v) for e, v in
+             zip([10, 20, 30, 40, 50, 60, 70], [0.6, 0.7, 0.8, 0.805, 0.79, 0.75, 0.95])]
+    assert stops == [False, False, False, False, False, True, True]
     assert rule.selected_epoch(2000) == 30
-    # Exponential smoothing: s = a * v + (1 - a) * s, started at the first value.
+    # "min" mode with a relative tolerance (a loss).
+    rule = EarlyStopping(tol=0.02, patience=2, smoothing=1.0, mode="min", relative=True)
+    stops = [rule.update(e, v) for e, v in zip([10, 20, 30, 40, 50], [1.0, 0.9, 0.89, 0.95, 0.5])]
+    assert stops == [False, False, False, True, True] and rule.selected_epoch(2000) == 20
+    # Exponential smoothing: s = a * v + (1 - a) * s, started at the first value; NaN ignored.
     rule = EarlyStopping(tol=0.0, patience=5, smoothing=0.5)
-    for e, v in zip([10, 20, 30], [1.0, 0.0, float("nan")]):
+    for e, v in zip([10, 20, 30], [0.0, 1.0, float("nan")]):
         rule.update(e, v)
     assert rule.smoothed == pytest.approx(0.5) and rule.best_epoch == 20
-    # Never stopping: the epoch of the best value; no finite value: the budget.
+    # No finite value: the budget.
     rule = EarlyStopping()
     rule.update(10, float("nan"))
     assert rule.selected_epoch(2000) == 2000
+    with pytest.raises(ValueError):
+        EarlyStopping(mode="median")
 
 
 def test_inductive_early_stopping_selects_and_trains_epochs():
@@ -519,8 +527,8 @@ def test_inductive_early_stopping_selects_and_trains_epochs():
     sel = ind.num_epochs
     assert ind.max_epochs == 60 and 5 <= sel <= 60 and sel % 5 == 0
     trace = ind._cv_trace
-    assert list(trace.columns) == ["epoch", "val_loss", "val_loss_smoothed"]
-    assert np.isfinite(trace["val_loss"]).all() and trace["epoch"].max() <= 60
+    assert list(trace.columns) == ["epoch", "val_auc", "val_auc_smoothed"]
+    assert trace["val_auc"].between(0, 1).all() and trace["epoch"].max() <= 60
     make_deterministic(42)
     plain = Embedder(epochs=sel, na_encoding=NA_ENCODING, embedding_dimension=DIMENSION,
                      device=DEVICE)

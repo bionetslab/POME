@@ -32,26 +32,35 @@ def compute_roc(graph_data, neg_edges_per_pair, node_embeddings, decoder_model):
 
 
 class EarlyStopping:
-    """Classical early stopping on an exponentially smoothed, lower-is-better validation signal.
+    """Classical early stopping on an exponentially smoothed validation signal.
 
     Every check, the raw value is smoothed with a causal exponential moving average
     (``s = smoothing * value + (1 - smoothing) * s``, started at the first value). A check improves
-    on the best smoothed value only if it is lower than ``best - tol * |best|`` (relative minimum
-    improvement). After ``patience`` consecutive checks without improvement the rule stops; the
-    selected epoch is the one of the best smoothed value (also when the rule never stops). It only
-    looks at past checks, so applying it to a recorded trace selects the same epoch as running it
-    online during training. Non-finite values are ignored.
+    on the best smoothed value only if it beats it by more than ``tol`` (``mode="max"``: higher is
+    better, e.g. a validation AUC; ``"min"``: lower is better, e.g. a loss), where ``tol`` is
+    absolute, or relative to ``|best|`` when ``relative``. After ``patience`` consecutive checks
+    without improvement the rule stops; the selected epoch is the one of the best smoothed value
+    (also when the rule never stops). It only looks at past checks, so applying it to a recorded
+    trace selects the same epoch as running it online during training. Non-finite values are
+    ignored.
     """
 
-    def __init__(self, tol=0.02, patience=2, smoothing=0.1):
+    def __init__(self, tol=0.01, patience=3, smoothing=0.3, mode="max", relative=False):
         if tol < 0 or patience < 1 or not 0 < smoothing <= 1:
             raise ValueError("need tol >= 0, patience >= 1 and 0 < smoothing <= 1.")
+        if mode not in ("max", "min"):
+            raise ValueError("mode must be 'max' or 'min'.")
         self.tol, self.patience, self.smoothing = float(tol), int(patience), float(smoothing)
+        self.mode, self.relative = mode, bool(relative)
         self.smoothed = None
-        self.best = float("inf")
+        self.best = None
         self.best_epoch = None
         self.wait = 0
         self.stopped = False
+
+    def _improves(self, value):
+        margin = self.tol * abs(self.best) if self.relative else self.tol
+        return (value > self.best + margin) if self.mode == "max" else (value < self.best - margin)
 
     def update(self, epoch, value):
         """Feed the signal at `epoch`; returns True once the rule has stopped."""
@@ -62,7 +71,7 @@ class EarlyStopping:
         value = float(value)
         self.smoothed = value if self.smoothed is None else (
             self.smoothing * value + (1 - self.smoothing) * self.smoothed)
-        if self.best_epoch is None or self.smoothed < self.best - self.tol * abs(self.best):
+        if self.best_epoch is None or self._improves(self.smoothed):
             self.best, self.best_epoch, self.wait = self.smoothed, epoch, 0
         else:
             self.wait += 1
