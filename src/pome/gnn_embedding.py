@@ -8,9 +8,10 @@ import pandas as pd
 import numpy as np
 from torch_geometric.seed import seed_everything
 from sklearn.base import BaseEstimator, ClassifierMixin
+from sklearn.model_selection import KFold
 import joblib
 from pome.models import GraphAutoencoder, ValueRegressor
-from pome.utils import spectral_encoding_table, spectral_sample_embedding, gram_discrepancy, compute_roc, repeat_pad_to_max_cols, bin_column_non_linear, bin_column_with_na_adjusted, signed_power_bins, get_zscore_bins
+from pome.utils import EarlyStopping, spectral_encoding_table, spectral_sample_embedding, gram_discrepancy, compute_roc, repeat_pad_to_max_cols, bin_column_non_linear, bin_column_with_na_adjusted, signed_power_bins, get_zscore_bins
 
 def make_deterministic(seed=42):
     # 1. Basic seeding
@@ -53,6 +54,13 @@ class Embedder(BaseEstimator, ClassifierMixin):
                  gram_anchor_weight : float = 10.0,
                  gram_reference_components : int = 8,
                  inductive : bool = False,
+                 early_stopping : bool = True,
+                 cv_folds : int = 3,
+                 cv_eval_every : int = 10,
+                 cv_seed : int = 42,
+                 stopping_tol : float = 0.02,
+                 stopping_patience : int = 2,
+                 stopping_smoothing : float = 0.1,
                  ):
         self.embedding_dimension=embedding_dimension
         self.bins_per_continuous=bins_per_continuous
@@ -136,17 +144,47 @@ class Embedder(BaseEstimator, ClassifierMixin):
             raise ValueError("gram_reference_components must be None or an int >= 1.")
         self.gram_reference_components = (None if gram_reference_components is None
                                           else int(gram_reference_components))
-        # Inductive use (embedding unseen samples with transform()): trains for a fixed budget of
-        # `epochs`, by default 2000 instead of 500. No early stopping: in a validation against
-        # downstream linear probing of unseen samples, every label-free stopping rule tested
-        # (sample-holdout CV on a train-vs-held-out RankMe gap, held-out link loss / AUC) selected
-        # shorter training with lower downstream performance than the full budget. transform()
-        # works after any fit; the flag only sets the default budget.
+        # Inductive use (embedding unseen samples with transform()): the budget `epochs` defaults to
+        # 2000 instead of 500, and with `early_stopping` (default) fit() first selects the number of
+        # training epochs by a sample-holdout CV: `cv_folds` folds hold out whole samples and are
+        # trained in lockstep (constant lr); every `cv_eval_every` epochs the held-out samples are
+        # embedded inductively (exactly like transform()) and their link-prediction loss (BCE of
+        # their observed values vs. all alternative values of the same variable) is averaged over
+        # the folds. Classical early stopping on this loss, smoothed by a causal exponential moving
+        # average (weight `stopping_smoothing` on the newest check), stops after
+        # `stopping_patience` checks without a relative improvement of `stopping_tol`, and the
+        # epoch of the best smoothed loss is selected. The final model is then trained on all
+        # samples for that many epochs (lr schedule over the selected epochs). The rule and its
+        # defaults were chosen by the downstream linear-probing regret of unseen samples (3 datasets,
+        # 10 splits) among label-free criteria. transform() works after any fit.
         self.inductive = inductive
+        if not (isinstance(cv_folds, (int, np.integer)) and cv_folds >= 2):
+            raise ValueError("cv_folds must be an int >= 2.")
+        if not (isinstance(cv_eval_every, (int, np.integer)) and cv_eval_every >= 1):
+            raise ValueError("cv_eval_every must be an int >= 1.")
+        EarlyStopping(stopping_tol, stopping_patience, stopping_smoothing)  # validates the values
+        self.early_stopping = early_stopping
+        self.cv_folds = cv_folds
+        self.cv_eval_every = cv_eval_every
+        self.cv_seed = cv_seed
+        self.stopping_tol = stopping_tol
+        self.stopping_patience = stopping_patience
+        self.stopping_smoothing = stopping_smoothing
 
     @property
     def num_epochs(self):
-        """Number of training epochs fit() runs: `epochs`, or its default (2000 if inductive else 500)."""
+        """Number of training epochs of the final fit.
+
+        Before fit(): the budget, i.e. `epochs` or its default (2000 if inductive else 500). After an
+        inductive fit with early stopping: the CV-selected number of epochs that was trained.
+        """
+        if getattr(self, "_selected_epochs", None) is not None:
+            return self._selected_epochs
+        return self.max_epochs
+
+    @property
+    def max_epochs(self):
+        """Training budget: `epochs`, or its default (2000 if inductive else 500)."""
         if self.epochs is not None:
             return int(self.epochs)
         return 2000 if self.inductive else 500
@@ -163,6 +201,18 @@ class Embedder(BaseEstimator, ClassifierMixin):
         """
         # Translate input data into graph based format.
         input_data = X.copy()
+
+        # For inductive use, first select the number of training epochs by sample-holdout CV with
+        # early stopping on the held-out link loss. The global torch RNG is saved/restored around
+        # the CV, so the final training is bit-identical to a fit with that fixed epoch count.
+        self._selected_epochs = None
+        if self.inductive and self.early_stopping:
+            rng_state = torch.get_rng_state()
+            try:
+                selected = self._select_epochs_via_cv(input_data)
+            finally:
+                torch.set_rng_state(rng_state)
+            self._selected_epochs = selected
 
         discrete_data, graph_data, _, sample_node_dict, value_node_dict, var_value_dict, neg_edges_per_pair, variable_names, variable_embedding_ids, cont_bin_names, cont_bin_embedding_ids, bin_stats = self.data_to_graph(
                           input_data,
@@ -688,6 +738,183 @@ class Embedder(BaseEstimator, ClassifierMixin):
             pairs_per_sample, num_existing_nodes, device)
         latent = self._frozen_encode(augmented_embeds, augmented_edge_index)
         return latent, num_existing_nodes
+
+    def _select_epochs_via_cv(self, input_data):
+        """Select the number of training epochs by sample-holdout CV with early stopping.
+
+        The `cv_folds` folds are trained in lockstep for at most `max_epochs` epochs; every
+        `cv_eval_every` epochs the fold-mean held-out link loss is fed to an ``EarlyStopping`` rule
+        (see __init__). The trace of checks is kept in ``self._cv_trace`` (columns epoch, val_loss,
+        val_loss_smoothed).
+
+        Returns:
+            int: the selected number of epochs (at least `cv_eval_every`; the full budget when the
+                 CV is infeasible).
+        """
+        budget = self.max_epochs
+        self._cv_trace = None
+        sample_cols = [c for c in input_data.columns if c != self.type_column]
+        if len(sample_cols) < self.cv_folds:
+            print(f"[inductive] Not enough samples ({len(sample_cols)}) for {self.cv_folds}-fold CV; "
+                  f"training the full budget of {budget} epochs.")
+            return budget
+
+        kf = KFold(n_splits=self.cv_folds, shuffle=True, random_state=self.cv_seed)
+        contexts = []
+        for fold_idx, (train_idx, val_idx) in enumerate(kf.split(sample_cols)):
+            train_df = input_data[[sample_cols[i] for i in train_idx] + [self.type_column]]
+            val_df = input_data[[sample_cols[i] for i in val_idx] + [self.type_column]]
+            ctx = self._build_cv_fold(train_df, val_df, fold_idx, budget)
+            if ctx is not None:
+                contexts.append(ctx)
+        if len(contexts) < 2:
+            print(f"[inductive] Only {len(contexts)} usable CV fold(s); "
+                  f"training the full budget of {budget} epochs.")
+            return budget
+
+        rule = EarlyStopping(self.stopping_tol, self.stopping_patience, self.stopping_smoothing)
+        rows = []
+        for e in range(budget):
+            for ctx in contexts:
+                self._train_epoch(ctx["model"], ctx["optimizer"], ctx["graph_data"],
+                                  ctx["train_tensors"], e)
+            if (e + 1) % self.cv_eval_every:
+                continue
+            losses = [self._cv_val_loss(ctx) for ctx in contexts]
+            losses = [v for v in losses if np.isfinite(v)]
+            if not losses:
+                continue
+            stopped = rule.update(e + 1, float(np.mean(losses)))
+            rows.append(dict(epoch=e + 1, val_loss=float(np.mean(losses)),
+                             val_loss_smoothed=rule.smoothed))
+            if stopped:
+                break
+        self._cv_trace = pd.DataFrame(rows)
+        selected = max(int(rule.selected_epoch(budget)), self.cv_eval_every)
+        print(f"[inductive] early stopping {'fired' if rule.stopped else 'did not fire'} "
+              f"at epoch {rows[-1]['epoch'] if rows else 0}; selecting epochs={selected}.")
+        return selected
+
+    def _build_cv_fold(self, train_df, val_df, fold_idx, budget):
+        """Set up one CV fold: train-graph, model, training tensors, and held-out validation links.
+
+        Uses a throwaway Embedder so the inductive helpers (bin mapping, value-node lookup, directed
+        injection, frozen encoding) can be reused without mutating ``self``.
+
+        Returns:
+            dict | None: fold context, or None if the fold has no trainable negatives.
+        """
+        fold = Embedder(
+            embedding_dimension=self.embedding_dimension,
+            lr=self.lr,
+            bins_per_continuous=self.bins_per_continuous,
+            epochs=budget,
+            device=self.device,
+            layer_type=self.layer_type,
+            type_column=self.type_column,
+            na_encoding=self.non_informative_na,
+            informative_nas=self.informative_nas,
+            discretization_type=self.discretization_type,
+            negatives=self.negatives,
+            variable_anchor_weight=self.variable_anchor_weight,
+            gram_anchor_weight=self.gram_anchor_weight,
+            gram_reference_components=self.gram_reference_components,
+            inductive=False,
+        )
+
+        (_discrete, graph_data, _num_vars, _sample_node_dict, value_node_dict, var_value_dict,
+         neg_edges_per_pair, variable_names, variable_embedding_ids, _cont_bin_names,
+         cont_bin_embedding_ids, bin_stats) = fold.data_to_graph(
+            train_df, dtype_col=self.type_column,
+            ignore_na=self.non_informative_na, keep_na=self.informative_nas)
+
+        if not any(v.numel() > 0 for v in neg_edges_per_pair.values()):
+            return None
+
+        # Populate the attributes the inductive helpers read.
+        fold._value_node_dict = value_node_dict
+        fold._bin_stats = bin_stats
+        fold._cont_vars = set(train_df.index[train_df[self.type_column].isin(['numerical', 'cont'])])
+        fold._variable_names = variable_names
+
+        # Build the fold model (mirrors compute_node_embeddings).
+        num_embeddings = int(torch.max(graph_data.node_to_embeddings)) + 1
+        graph_data = graph_data.to(self.device)
+        variable_embedding_ids = variable_embedding_ids.to(self.device)
+        cont_bin_embedding_ids = cont_bin_embedding_ids.to(self.device)
+        fold.model = GraphAutoencoder(
+            num_embeddings=num_embeddings,
+            embedding_dim=self.embedding_dimension,
+            encoder_layer=self.layer_type,
+            node_to_embeddings_index=graph_data.node_to_embeddings,
+            variable_embeddings_ids=variable_embedding_ids,
+            bin_embedding_ids=cont_bin_embedding_ids).to(self.device)
+        self._initialize_encodings(fold.model, graph_data)
+        fold._graph_data = graph_data
+        optimizer = torch.optim.Adam(fold.model.parameters(), lr=self.lr)
+
+        # Pre-sample negatives from a fold-local RNG so CV does not disturb the global RNG stream.
+        generator = torch.Generator(device=self.device)
+        generator.manual_seed(self.cv_seed + fold_idx)
+        train_tensors = self._prepare_training_tensors(
+            neg_edges_per_pair, graph_data, budget, generator=generator)
+
+        # Held-out validation links against the fold's value vocabulary. Offsets must match
+        # _augmented_edge_index / _inductive_forward, so keep the full pairs list (including
+        # edgeless held-out samples, which simply contribute no links).
+        val_samples = [c for c in val_df.columns if c != self.type_column]
+        val_data = val_df.drop(columns=[self.type_column])
+        pairs_per_sample = [fold._sample_value_node_pairs(val_data, s) for s in val_samples]
+
+        num_existing_nodes = graph_data.num_nodes
+        pos_src, pos_dst, neg_src, neg_dst, neg_weight = [], [], [], [], []
+        for offset, pairs in enumerate(pairs_per_sample):
+            val_node = num_existing_nodes + offset
+            for var, value_node in pairs:
+                pos_src.append(val_node)
+                pos_dst.append(value_node)
+                # Negatives: the other observed, non-NA values this variable can take (sorted, so
+                # the order does not depend on the per-process string hash seed).
+                cands = sorted(value_node_dict[label] for label, is_not_na in var_value_dict[var]
+                               if is_not_na and value_node_dict[label] != value_node)
+                for cand in cands:
+                    neg_src.append(val_node)
+                    neg_dst.append(cand)
+                    neg_weight.append(1.0 / len(cands))
+
+        return {
+            "fold": fold,
+            "model": fold.model,
+            "optimizer": optimizer,
+            "graph_data": graph_data,
+            "train_tensors": train_tensors,
+            "pairs_per_sample": pairs_per_sample,
+            "pos_edge_index": torch.tensor([pos_src, pos_dst], dtype=torch.long, device=self.device),
+            "neg_edge_index": torch.tensor([neg_src, neg_dst], dtype=torch.long, device=self.device),
+            "neg_weight": torch.tensor(neg_weight, dtype=torch.float32, device=self.device),
+        }
+
+    def _cv_val_loss(self, ctx):
+        """Held-out link loss of one CV fold at the current model state.
+
+        The fold's held-out samples are embedded inductively (exactly like transform()); the loss is
+        the BCE of their observed values (positives) vs. all alternative values of the same variable
+        (negatives, each pair's alternatives weighted 1/#alternatives, as the "all" negatives of the
+        training loss). NaN if the fold has no held-out links.
+        """
+        pos, neg, w = ctx["pos_edge_index"], ctx["neg_edge_index"], ctx["neg_weight"]
+        if not ctx["pairs_per_sample"] or pos.numel() == 0 or neg.numel() == 0:
+            return float("nan")
+        fold = ctx["fold"]
+        fold.model.eval()
+        with torch.no_grad():
+            latent, _ = fold._inductive_forward(ctx["pairs_per_sample"])
+            p_pos = fold.model.decoder(latent, pos).reshape(-1).clamp(1e-7, 1 - 1e-7)
+            p_neg = fold.model.decoder(latent, neg).reshape(-1).clamp(1e-7, 1 - 1e-7)
+            bce = (-torch.log(p_pos).sum() - (w * torch.log1p(-p_neg)).sum()) / (
+                pos.size(1) + w.sum())
+        fold.model.train()
+        return float(bce)
 
     def _move_self_tensors(self, device):
         """Move all tensor-like attributes of self to given device."""

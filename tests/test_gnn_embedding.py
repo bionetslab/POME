@@ -475,7 +475,7 @@ def test_informative_na_nonlinear():
     assert embedder._ap >= 0
 
 
-# --- Inductive mode: fixed training budget -------------------------------------------
+# --- Inductive mode: training budget and early stopping --------------------------------------
 
 def test_inductive_default_budget():
     # epochs=None resolves to 2000 with inductive=True and 500 otherwise; an explicit value wins.
@@ -485,22 +485,63 @@ def test_inductive_default_budget():
     assert Embedder(epochs=30).num_epochs == 30
     with pytest.raises(ValueError):
         Embedder(epochs=0)
+    for bad in (dict(cv_folds=1), dict(cv_eval_every=0), dict(stopping_tol=-0.1),
+                dict(stopping_patience=0), dict(stopping_smoothing=0.0)):
+        with pytest.raises(ValueError):
+            Embedder(**bad)
 
 
-def test_inductive_trains_fixed_budget_without_stopping():
-    # inductive=True only changes the default budget: with the same epochs and seed it trains
-    # exactly like a plain fit, and transform() works on the result.
+def test_early_stopping_rule():
+    from pome.utils import EarlyStopping
+    # Smoothing 1 = raw signal: improves until epoch 30, then 2 checks without a 2 % improvement.
+    rule = EarlyStopping(tol=0.02, patience=2, smoothing=1.0)
+    stops = [rule.update(e, v) for e, v in zip([10, 20, 30, 40, 50, 60], [1.0, 0.9, 0.8, 0.79, 0.85, 0.5])]
+    assert stops == [False, False, False, False, True, True]
+    assert rule.selected_epoch(2000) == 30
+    # Exponential smoothing: s = a * v + (1 - a) * s, started at the first value.
+    rule = EarlyStopping(tol=0.0, patience=5, smoothing=0.5)
+    for e, v in zip([10, 20, 30], [1.0, 0.0, float("nan")]):
+        rule.update(e, v)
+    assert rule.smoothed == pytest.approx(0.5) and rule.best_epoch == 20
+    # Never stopping: the epoch of the best value; no finite value: the budget.
+    rule = EarlyStopping()
+    rule.update(10, float("nan"))
+    assert rule.selected_epoch(2000) == 2000
+
+
+def test_inductive_early_stopping_selects_and_trains_epochs():
+    # The CV selects a number of epochs <= budget (a multiple of cv_eval_every); the final model is
+    # trained exactly like a plain fit with that many epochs, and transform() works.
+    make_deterministic(42)
+    ind = Embedder(epochs=60, na_encoding=NA_ENCODING, embedding_dimension=DIMENSION,
+                   device=DEVICE, inductive=True, cv_eval_every=5)
+    ind.fit(example_df)
+    sel = ind.num_epochs
+    assert ind.max_epochs == 60 and 5 <= sel <= 60 and sel % 5 == 0
+    trace = ind._cv_trace
+    assert list(trace.columns) == ["epoch", "val_loss", "val_loss_smoothed"]
+    assert np.isfinite(trace["val_loss"]).all() and trace["epoch"].max() <= 60
+    make_deterministic(42)
+    plain = Embedder(epochs=sel, na_encoding=NA_ENCODING, embedding_dimension=DIMENSION,
+                     device=DEVICE)
+    plain.fit(example_df)
+    assert np.array_equal(ind.get_embeddings()[0].to_numpy(), plain.get_embeddings()[0].to_numpy())
+    assert ind.transform(example_df[SAMPLE_COLS[-2:] + ["type"]]).shape == (2, DIMENSION)
+
+
+def test_inductive_without_early_stopping_trains_full_budget():
+    # early_stopping=False: inductive=True only changes the default budget, so with the same epochs
+    # and seed it trains exactly like a plain fit.
     def fit(**kw):
         make_deterministic(42)
         e = Embedder(epochs=20, na_encoding=NA_ENCODING, embedding_dimension=DIMENSION,
                      device=DEVICE, **kw)
         e.fit(example_df)
         return e
-    ind, plain = fit(inductive=True), fit()
-    assert ind.epochs == 20 and not hasattr(ind, "_optimal_epochs")
+    ind, plain = fit(inductive=True, early_stopping=False), fit()
+    assert ind.num_epochs == 20 and not hasattr(ind, "_cv_trace")
     assert np.array_equal(ind.get_embeddings()[0].to_numpy(), plain.get_embeddings()[0].to_numpy())
-    new_embeddings = ind.transform(example_df[SAMPLE_COLS[-2:] + ["type"]])
-    assert new_embeddings.shape == (2, DIMENSION)
+    assert ind.transform(example_df[SAMPLE_COLS[-2:] + ["type"]]).shape == (2, DIMENSION)
 
 
 # ---------------------------------------------------------------------------------------------

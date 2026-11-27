@@ -31,6 +31,49 @@ def compute_roc(graph_data, neg_edges_per_pair, node_embeddings, decoder_model):
     return roc_auc, avg_precision
 
 
+class EarlyStopping:
+    """Classical early stopping on an exponentially smoothed, lower-is-better validation signal.
+
+    Every check, the raw value is smoothed with a causal exponential moving average
+    (``s = smoothing * value + (1 - smoothing) * s``, started at the first value). A check improves
+    on the best smoothed value only if it is lower than ``best - tol * |best|`` (relative minimum
+    improvement). After ``patience`` consecutive checks without improvement the rule stops; the
+    selected epoch is the one of the best smoothed value (also when the rule never stops). It only
+    looks at past checks, so applying it to a recorded trace selects the same epoch as running it
+    online during training. Non-finite values are ignored.
+    """
+
+    def __init__(self, tol=0.02, patience=2, smoothing=0.1):
+        if tol < 0 or patience < 1 or not 0 < smoothing <= 1:
+            raise ValueError("need tol >= 0, patience >= 1 and 0 < smoothing <= 1.")
+        self.tol, self.patience, self.smoothing = float(tol), int(patience), float(smoothing)
+        self.smoothed = None
+        self.best = float("inf")
+        self.best_epoch = None
+        self.wait = 0
+        self.stopped = False
+
+    def update(self, epoch, value):
+        """Feed the signal at `epoch`; returns True once the rule has stopped."""
+        if self.stopped:
+            return True
+        if value is None or not np.isfinite(value):
+            return False
+        value = float(value)
+        self.smoothed = value if self.smoothed is None else (
+            self.smoothing * value + (1 - self.smoothing) * self.smoothed)
+        if self.best_epoch is None or self.smoothed < self.best - self.tol * abs(self.best):
+            self.best, self.best_epoch, self.wait = self.smoothed, epoch, 0
+        else:
+            self.wait += 1
+            self.stopped = self.wait >= self.patience
+        return self.stopped
+
+    def selected_epoch(self, budget):
+        """Epoch of the best smoothed value (`budget` if no finite value was seen)."""
+        return budget if self.best_epoch is None else self.best_epoch
+
+
 def get_zscore_bins(K):
     if K == 15:
         return [-np.inf, -3.5, -3.0, -2.5, -2.0, -1.5, -1.0, -0.5, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, np.inf]

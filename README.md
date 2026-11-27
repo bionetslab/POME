@@ -57,12 +57,13 @@ if __name__ == "__main__":
 ```
 
 ## Embedding unseen samples
-Once fitted, POME can embed new samples that were not part of the training data using the frozen trained encoder, without any retraining. When new samples are the goal, set `inductive=True`, which raises the default training budget from 500 to 2,000 epochs:
+Once fitted, POME can embed new samples that were not part of the training data using the frozen trained encoder, without any retraining. When new samples are the goal, set `inductive=True`: the training budget rises from 500 to 2,000 epochs, and early stopping on held-out samples selects how many of them are trained:
 ```python
 from pome import Embedder, make_deterministic
 
 embedder = Embedder(na_encoding=-99.0, embedding_dimension=16, inductive=True)
-embedder.fit(train_df)                        # trains for the full budget (2,000 epochs)
+embedder.fit(train_df)                        # CV early stopping, then training on all samples
+print(embedder.num_epochs)                    # selected number of epochs
 new_embeddings = embedder.transform(test_df)  # frozen encoder, no retraining
 ```
 
@@ -93,8 +94,11 @@ POME trains so that repeated runs (different seeds) yield nearly identical embed
 - `enable_imputation : bool = False`: Set this to true if you want to use POME for imputation after training. It has to be set at construction time.
 
 ### Inductive mode
-`transform()` works after any fit. Training always runs for the full epoch budget; there is no early stopping, because label-free stopping rules (sample-holdout cross-validation on a train-vs-held-out effective-rank gap or on the held-out link-prediction loss) stopped earlier than the full budget and lowered the downstream (linear-probing) performance on unseen samples.
-- `inductive : bool = False`: Use the inductive default budget of 2,000 epochs (when `epochs` is not set).
+`transform()` works after any fit. With `inductive=True`, `fit()` first selects the number of training epochs by a sample-holdout cross-validation: the folds hold out whole samples, and every `cv_eval_every` epochs the held-out samples are embedded exactly like `transform()` does and scored by their link-prediction loss (observed vs. alternative values of each variable), averaged over the folds. Classical early stopping on this loss, smoothed by an exponential moving average, selects the epoch of the best smoothed loss; the final model is then trained on all samples for that many epochs (`num_epochs`; the per-check losses are in `_cv_trace`). Among the label-free criteria we compared (held-out link loss or AUC, raw or smoothed; held-out effective rank; the train-vs-held-out effective-rank gap of POME ≤ 1.4; a shorter fixed budget; the full budget), this rule had the lowest downstream linear-probing regret on unseen samples (3 datasets, 10 splits); its defaults were tuned there. The CV roughly adds the cost of training up to the stopping epoch once per fold.
+- `inductive : bool = False`: Inductive mode: default budget of 2,000 epochs (when `epochs` is not set) and CV early stopping.
+- `early_stopping : bool = True`: Use the CV early stopping in inductive mode; `False` trains the full budget.
+- `cv_folds : int = 3`, `cv_eval_every : int = 10`, `cv_seed : int = 42`: Number of CV folds, epochs between checks, and the seed of the fold split and the folds' negative sampling.
+- `stopping_tol : float = 0.02`, `stopping_patience : int = 2`, `stopping_smoothing : float = 0.1`: A check improves on the best smoothed loss only if it is lower by more than the relative tolerance; the CV stops after `stopping_patience` checks without improvement. `stopping_smoothing` is the weight of the newest check in the moving average.
 
 ### Checkpointing & monitoring
 All of these are disabled by default and add no cost to the training loop when unused.
