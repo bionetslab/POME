@@ -65,7 +65,7 @@ class Embedder(BaseEstimator, ClassifierMixin):
                  ):
         self.embedding_dimension=embedding_dimension
         self.bins_per_continuous=bins_per_continuous
-        # Training budget. None (default) = 500 epochs, or 2000 with inductive=True (see below).
+        # Training budget. None (default) = 2000 epochs, transductive and inductive (see below).
         if epochs is not None and not (isinstance(epochs, (int, np.integer)) and epochs >= 1):
             raise ValueError("epochs must be None or an int >= 1.")
         self.epochs = epochs
@@ -145,9 +145,8 @@ class Embedder(BaseEstimator, ClassifierMixin):
             raise ValueError("gram_reference_components must be None or an int >= 1.")
         self.gram_reference_components = (None if gram_reference_components is None
                                           else int(gram_reference_components))
-        # Inductive use (embedding unseen samples with transform()): the budget `epochs` defaults to
-        # 2000 instead of 500, and with `early_stopping` (default) fit() first selects the number of
-        # training epochs by a sample-holdout CV: `cv_folds` folds hold out whole samples and are
+        # Inductive use (embedding unseen samples with transform()): with `early_stopping` (default)
+        # fit() first selects the number of training epochs by a sample-holdout CV: `cv_folds` folds hold out whole samples and are
         # trained in lockstep (constant lr); every `cv_eval_every` epochs the held-out samples are
         # embedded inductively (exactly like transform()) and their link-prediction ROC-AUC (their
         # observed values vs. all alternative values of the same variable) is averaged over the
@@ -177,7 +176,7 @@ class Embedder(BaseEstimator, ClassifierMixin):
     def num_epochs(self):
         """Number of training epochs of the final fit.
 
-        Before fit(): the budget, i.e. `epochs` or its default (2000 if inductive else 500). After an
+        Before fit(): the budget, i.e. `epochs` or its default (2000). After an
         inductive fit with early stopping: the CV-selected number of epochs that was trained.
         """
         if getattr(self, "_selected_epochs", None) is not None:
@@ -186,10 +185,10 @@ class Embedder(BaseEstimator, ClassifierMixin):
 
     @property
     def max_epochs(self):
-        """Training budget: `epochs`, or its default (2000 if inductive else 500)."""
+        """Training budget: `epochs`, or its default (2000)."""
         if self.epochs is not None:
             return int(self.epochs)
-        return 2000 if self.inductive else 500
+        return 2000
 
     def fit(self, X, y=None):
         """Sklearn-based fit method for given tabular df.

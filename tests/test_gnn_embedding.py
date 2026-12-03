@@ -478,8 +478,8 @@ def test_informative_na_nonlinear():
 # --- Inductive mode: training budget and early stopping --------------------------------------
 
 def test_inductive_default_budget():
-    # epochs=None resolves to 2000 with inductive=True and 500 otherwise; an explicit value wins.
-    assert Embedder().num_epochs == 500
+    # epochs=None resolves to 2000, transductive and inductive; an explicit value wins.
+    assert Embedder().num_epochs == 2000
     assert Embedder(inductive=True).num_epochs == 2000
     assert Embedder(inductive=True, epochs=30).num_epochs == 30
     assert Embedder(epochs=30).num_epochs == 30

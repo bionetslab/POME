@@ -57,7 +57,7 @@ if __name__ == "__main__":
 ```
 
 ## Embedding unseen samples
-Once fitted, POME can embed new samples that were not part of the training data using the frozen trained encoder, without any retraining. When new samples are the goal, set `inductive=True`: the training budget rises from 500 to 2,000 epochs, and early stopping on held-out samples selects how many of them are trained:
+Once fitted, POME can embed new samples that were not part of the training data using the frozen trained encoder, without any retraining. When new samples are the goal, set `inductive=True`: early stopping on held-out samples then selects how many of the 2,000 budget epochs are trained:
 ```python
 from pome import Embedder, make_deterministic
 
@@ -73,7 +73,7 @@ POME's Embedder class allows for the specification of the following parameters:
 
 ### Core
 - `embedding_dimension : int = 32`: Specifies the number of dimensions of the sample & variable embeddings learned by POME.
-- `epochs : int = None`: Number of training epochs. `None` uses the default budget: 500, or 2,000 with `inductive=True`.
+- `epochs : int = None`: Number of training epochs. `None` uses the default budget of 2,000 epochs (transductive and inductive).
 - `device : str = "cpu"`: Specifies whether to train on CPU ("cpu") or GPU ("cuda").
 
 ### Training stability
