@@ -835,3 +835,129 @@ def test_gram_reference_components_selects_top_k():
                                                          g.num_nodes, 2))
     assert np.isfinite(e.get_embeddings()[0].to_numpy()).all()
 
+
+
+# ---------------------------------------------------------------- efficient="runtime" vs "memory"
+#
+# efficient="memory" must reproduce efficient="runtime" exactly (on CPU): same negative pool, same
+# per-epoch negatives, same fitted model, same global RNG state afterwards.
+
+INFORMATIVE_NA = -88.0
+
+
+def _informative_na_df():
+    """example_df with informative NAs in a categorical and a continuous variable (NA positives)."""
+    df = example_df.copy()
+    df.loc["cat", SAMPLE_COLS[0]] = INFORMATIVE_NA
+    df.loc["cat.1", SAMPLE_COLS[1]] = INFORMATIVE_NA
+    df.loc["cont", SAMPLE_COLS[2]] = INFORMATIVE_NA
+    return df
+
+
+def _negative_pools(df, keep_na=()):
+    runtime = Embedder(na_encoding=NA_ENCODING, efficient="runtime").data_to_graph(
+        df, dtype_col="type", ignore_na=NA_ENCODING, keep_na=list(keep_na))
+    memory = Embedder(na_encoding=NA_ENCODING, efficient="memory").data_to_graph(
+        df, dtype_col="type", ignore_na=NA_ENCODING, keep_na=list(keep_na))
+    return runtime, memory
+
+
+def test_efficient_validated():
+    assert Embedder().efficient == "runtime"
+    assert Embedder(efficient="memory").efficient == "memory"
+    with pytest.raises(ValueError):
+        Embedder(efficient="fast")
+
+
+@pytest.mark.parametrize("informative", [False, True])
+def test_memory_negative_pool_matches_runtime_pool(informative):
+    from pome.utils import NegativeSampler, repeat_pad_to_max_cols
+    df, keep_na = (_informative_na_df(), [INFORMATIVE_NA]) if informative else (example_df, [])
+    runtime, memory = _negative_pools(df, keep_na)
+    pairs, sampler = runtime[6], memory[6]
+    assert isinstance(pairs, dict) and isinstance(sampler, NegativeSampler)
+    # Everything else data_to_graph returns is unchanged.
+    assert torch.equal(runtime[1].edge_index, memory[1].edge_index)
+    assert runtime[3] == memory[3] and runtime[4] == memory[4]
+
+    # All negatives, in the same pair order (the order compute_roc and negatives="all" see).
+    nonempty = [t for t in pairs.values() if t.numel() > 0]
+    assert sampler.num_pairs == len(nonempty)
+    assert torch.equal(sampler.all_negatives(), torch.cat(list(pairs.values()), dim=1))
+    assert torch.equal(torch.cat(list(sampler.chunks(max_negatives=7)), dim=1),
+                       sampler.all_negatives())
+
+    # Same negative for every possible random index (incl. the cyclic padding of short pairs).
+    padded = repeat_pad_to_max_cols(nonempty)
+    assert sampler.max_cols == padded.shape[2]
+    rows = torch.arange(sampler.num_pairs)
+    for r in range(sampler.max_cols):
+        idx = torch.full((sampler.num_pairs,), r, dtype=torch.long)
+        assert torch.equal(sampler.sample(idx), padded[rows, :, idx].T)
+
+
+def test_memory_mode_draws_negatives_per_epoch():
+    runtime, memory = _negative_pools(example_df)
+    epochs = 25
+    t_run = Embedder(efficient="runtime")._prepare_training_tensors(runtime[6], runtime[1], epochs)
+    t_mem = Embedder(efficient="memory")._prepare_training_tensors(memory[6], memory[1], epochs)
+    # Runtime pre-draws an (epochs x #pairs) index tensor; memory keeps no per-epoch state.
+    assert t_run["all_rand_indices"].shape == (epochs, t_run["B"])
+    assert "all_rand_indices" not in t_mem and "neg_edges_tensor" not in t_mem
+    assert torch.equal(t_run["labels"], t_mem["labels"])
+
+
+def _fit_pair(df=example_df, seed=7, **kw):
+    """Fit the same configuration with both efficient modes; return (runtime, memory, rng states)."""
+    fits, states = [], []
+    for efficient in ("runtime", "memory"):
+        make_deterministic(seed)
+        e = Embedder(**{"epochs": 30, **kw}, na_encoding=NA_ENCODING,
+                     embedding_dimension=DIMENSION, device=DEVICE, efficient=efficient)
+        e.fit(df)
+        fits.append(e)
+        states.append(torch.get_rng_state())
+    return fits[0], fits[1], states
+
+
+def _assert_identical_fits(a, b):
+    for x, y in zip(a.get_embeddings()[:3], b.get_embeddings()[:3]):
+        pd.testing.assert_frame_equal(x, y, check_exact=True)
+    for (name, p), (_, q) in zip(a.model.state_dict().items(), b.model.state_dict().items()):
+        assert torch.equal(p.cpu(), q.cpu()), name
+    assert a._auc == b._auc and a._ap == b._ap
+
+
+@pytest.mark.parametrize("negatives", ["sampled", "all"])
+def test_memory_fit_identical_to_runtime(negatives):
+    a, b, (s_a, s_b) = _fit_pair(negatives=negatives)
+    _assert_identical_fits(a, b)
+    # Global RNG left in the same state, so anything drawn after fit() is unaffected too.
+    assert torch.equal(s_a, s_b)
+
+
+def test_memory_fit_identical_to_runtime_with_informative_nas_and_imputation():
+    df = _informative_na_df()
+    a, b, _ = _fit_pair(df, informative_nas=[INFORMATIVE_NA], enable_imputation=True,
+                        discretization_type="nonlinear")
+    _assert_identical_fits(a, b)
+    pd.testing.assert_frame_equal(a.impute_all(na_value=NA_ENCODING),
+                                  b.impute_all(na_value=NA_ENCODING), check_exact=True)
+
+
+def test_memory_inductive_cv_identical_to_runtime():
+    a, b, _ = _fit_pair(epochs=40, inductive=True, cv_eval_every=5, stopping_patience=2)
+    assert a.num_epochs == b.num_epochs
+    pd.testing.assert_frame_equal(a._cv_trace, b._cv_trace, check_exact=True)
+    _assert_identical_fits(a, b)
+    new = example_df[SAMPLE_COLS[:3] + ["type"]]
+    pd.testing.assert_frame_equal(a.transform(new), b.transform(new), check_exact=True)
+
+
+def test_memory_mode_checkpoint_roundtrip(tmp_path):
+    e = Embedder(epochs=20, na_encoding=NA_ENCODING, embedding_dimension=DIMENSION, device=DEVICE,
+                 efficient="memory", file_name="mem", output_path=str(tmp_path),
+                 epoch_checkpoints=10)
+    e.fit(example_df)
+    loaded = joblib.load(tmp_path / "mem_epoch_9.joblib")
+    assert loaded.efficient == "memory" and 0 <= loaded._auc <= 1

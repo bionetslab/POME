@@ -12,12 +12,18 @@ def compute_roc(graph_data, neg_edges_per_pair, node_embeddings, decoder_model):
 
     device = node_embeddings.device
     pos_edge_index = graph_data.unique_edges.to(device)
-    # Sample negative edges running between nodes of group 0 and 1.
-    neg_edge_index = torch.cat(neg_edges_per_pair, dim=1).to(device)
 
     # Compute link probabilities using dot-product.
     pos_scores = link_similarity(node_embeddings, pos_edge_index, decoder_model=decoder_model)
-    neg_scores = link_similarity(node_embeddings, neg_edge_index, decoder_model=decoder_model)
+    if isinstance(neg_edges_per_pair, NegativeSampler):
+        # efficient="memory": generate and score the negatives chunk by chunk (pair order).
+        neg_scores = torch.cat([
+            link_similarity(node_embeddings, chunk.to(device), decoder_model=decoder_model).reshape(-1)
+            for chunk in neg_edges_per_pair.chunks()])
+    else:
+        # Sample negative edges running between nodes of group 0 and 1.
+        neg_edge_index = torch.cat(neg_edges_per_pair, dim=1).to(device)
+        neg_scores = link_similarity(node_embeddings, neg_edge_index, decoder_model=decoder_model)
     
     # Merge scores and labels for ROC computation using decoder-based similarity.
     y_true = torch.cat([torch.ones(pos_scores.size(0)), torch.zeros(neg_scores.size(0))]).detach()
@@ -206,6 +212,107 @@ def repeat_pad_to_max_cols(tensor_list):
         padded_list.append(repeated)
 
     return torch.stack(padded_list)  # shape: (B, 2, max_cols)
+
+
+
+class NegativeSampler:
+    """Compact negative-edge pool for ``efficient="memory"``.
+
+    Stores, per positive sample-variable pair with at least one alternative value, only the sample
+    node, the variable, the slot of the positive value in the variable's candidate list and the
+    number of alternatives, plus one (variables x values) table of candidate value nodes. Negative
+    edges are generated on demand instead of being materialized per pair.
+
+    It reproduces ``efficient="runtime"`` exactly: pair order, candidate order (the iteration
+    order of ``var_value_dict[var]``) and the column chosen for a random index ``r`` in
+    ``[0, max_cols)`` (``r mod #alternatives``, i.e. the cyclic padding of
+    ``repeat_pad_to_max_cols``) are the same.
+    """
+
+    def __init__(self, sample_ids, var_ids, pos_slots, num_cands, value_table):
+        self.sample_ids = sample_ids   # (B,) long: sample node of each pair
+        self.var_ids = var_ids         # (B,) long: row of the pair's variable in value_table
+        self.pos_slots = pos_slots     # (B,) long: slot of the positive value (#values if NA)
+        self.num_cands = num_cands     # (B,) long: number of alternatives (>= 1)
+        self.value_table = value_table # (V, max_values) long: candidate value nodes per variable
+
+    @classmethod
+    def from_pairs(cls, positive_edge_pairs, var_value_dict, sample_node_ids, value_node_ids):
+        """Build the pool from data_to_graph's positive pairs (same order as its pair dict)."""
+        var_rows, var_slots, table = {}, {}, []
+        for var, values in var_value_dict.items():
+            # Same iteration order of the set as in the per-pair construction.
+            labels = [label for label, is_not_na in values if is_not_na]
+            var_rows[var] = len(table)
+            var_slots[var] = {label: i for i, label in enumerate(labels)}
+            table.append([value_node_ids[label] for label in labels])
+        sample_ids, var_ids, pos_slots, num_cands = [], [], [], []
+        for var, sample, pos_value in positive_edge_pairs:
+            slots = var_slots[var]
+            n_values = len(slots)
+            slot = slots.get(pos_value, n_values)
+            n_cand = n_values - 1 if slot < n_values else n_values
+            if n_cand == 0:
+                continue
+            sample_ids.append(sample_node_ids[sample])
+            var_ids.append(var_rows[var])
+            pos_slots.append(slot)
+            num_cands.append(n_cand)
+        width = max([len(row) for row in table] + [1])
+        value_table = torch.tensor([row + [0] * (width - len(row)) for row in table] or [[0]],
+                                   dtype=torch.long)
+        as_long = lambda x: torch.tensor(x, dtype=torch.long)
+        return cls(as_long(sample_ids), as_long(var_ids), as_long(pos_slots), as_long(num_cands),
+                   value_table)
+
+    @property
+    def num_pairs(self):
+        return int(self.sample_ids.numel())
+
+    @property
+    def max_cols(self):
+        return int(self.num_cands.max()) if self.num_pairs else 0
+
+    @property
+    def num_negatives(self):
+        return int(self.num_cands.sum())
+
+    def to(self, device):
+        for name in ("sample_ids", "var_ids", "pos_slots", "num_cands", "value_table"):
+            setattr(self, name, getattr(self, name).to(device))
+        return self
+
+    def _edges(self, rows, cols):
+        """Negative edges for pairs `rows` and alternative indices `cols` (< num_cands[rows])."""
+        cols = cols + (cols >= self.pos_slots[rows]).long()  # skip the positive value's slot
+        return torch.stack([self.sample_ids[rows], self.value_table[self.var_ids[rows], cols]])
+
+    def sample(self, rand_indices):
+        """One negative per pair from random indices in [0, max_cols), shape (2, num_pairs)."""
+        rows = torch.arange(self.num_pairs, device=rand_indices.device)
+        return self._edges(rows, rand_indices % self.num_cands)
+
+    def all_negatives(self, start=0, stop=None):
+        """All alternatives of the pairs start..stop-1, pair by pair, shape (2, #negatives)."""
+        stop = self.num_pairs if stop is None else stop
+        counts = self.num_cands[start:stop]
+        rows = torch.repeat_interleave(
+            torch.arange(start, stop, device=counts.device), counts)
+        first = torch.cumsum(counts, 0) - counts
+        cols = torch.arange(rows.numel(), device=counts.device) - \
+            torch.repeat_interleave(first, counts)
+        return self._edges(rows, cols)
+
+    def chunks(self, max_negatives=1 << 22):
+        """Yield all_negatives() in pieces of at most ~max_negatives edges (in pair order)."""
+        cum = torch.cumsum(self.num_cands, 0).cpu()
+        start = 0
+        while start < self.num_pairs:
+            offset = int(cum[start - 1]) if start else 0
+            stop = int(torch.searchsorted(cum, offset + max_negatives, right=True))
+            stop = max(stop, start + 1)
+            yield self.all_negatives(start, stop)
+            start = stop
 
 
 
