@@ -1,4 +1,4 @@
-from torch_geometric.nn import GATConv
+from torch_geometric.nn import GATConv, GCNConv, SAGEConv
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -9,11 +9,13 @@ class GraphEncoder(torch.nn.Module):
         
         layer_type = layer_type.upper()
 
-        # Pick the right layer constructor
-        if layer_type == "GAT":
-            Layer = GATConv
-        else:
-            raise ValueError(f"Unknown layer_type: {layer_type}. Choose from ['GAT']")
+        # Pick the right layer constructor (all with PyG defaults: single-head GAT, GCN with
+        # self-loops and symmetric degree normalization, GraphSAGE with mean aggregation and a
+        # separate root weight).
+        layers = {"GAT": GATConv, "GCN": GCNConv, "SAGE": SAGEConv}
+        if layer_type not in layers:
+            raise ValueError(f"Unknown layer_type: {layer_type}. Choose from {list(layers)}")
+        Layer = layers[layer_type]
 
         self.convs = torch.nn.ModuleList()
 

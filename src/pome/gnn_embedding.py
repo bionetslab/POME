@@ -35,7 +35,7 @@ class Embedder(BaseEstimator, ClassifierMixin):
                  bins_per_continuous=15,
                  epochs=None,
                  device="cpu",
-                 layer_type="GAT",
+                 layer_type : str = None,
                  type_column : str = "type",
                  na_encoding : float = -99.0,
                  informative_nas : list = [],
@@ -72,6 +72,9 @@ class Embedder(BaseEstimator, ClassifierMixin):
         self.epochs = epochs
         self.device = device
         self.lr = lr
+        # GNN layer of the encoder: "GAT", "GCN" or "SAGE". None (default) = "SAGE" with
+        # enable_imputation=True (best imputation in our ablation) and "GAT" otherwise (best
+        # embeddings for unseen samples). Resolved by `_encoder_layer()`.
         self.layer_type = layer_type
         self.model = None
         self.type_column = type_column
@@ -200,6 +203,15 @@ class Embedder(BaseEstimator, ClassifierMixin):
         if self.epochs is not None:
             return int(self.epochs)
         return 2000
+
+    def _encoder_layer(self) -> str:
+        """GNN layer type used for the encoder (resolves `layer_type=None`)."""
+        if self.layer_type is not None:
+            layer = str(self.layer_type).upper()
+            if layer not in ("GAT", "GCN", "SAGE"):
+                raise ValueError(f"Unknown layer_type: {self.layer_type}. Choose from ['GAT', 'GCN', 'SAGE'] or None.")
+            return layer
+        return "SAGE" if self.enable_imputation else "GAT"
 
     def fit(self, X, y=None):
         """Sklearn-based fit method for given tabular df.
@@ -822,7 +834,7 @@ class Embedder(BaseEstimator, ClassifierMixin):
             bins_per_continuous=self.bins_per_continuous,
             epochs=budget,
             device=self.device,
-            layer_type=self.layer_type,
+            layer_type=self._encoder_layer(),
             type_column=self.type_column,
             na_encoding=self.non_informative_na,
             informative_nas=self.informative_nas,
@@ -858,7 +870,7 @@ class Embedder(BaseEstimator, ClassifierMixin):
         fold.model = GraphAutoencoder(
             num_embeddings=num_embeddings,
             embedding_dim=self.embedding_dimension,
-            encoder_layer=self.layer_type,
+            encoder_layer=self._encoder_layer(),
             node_to_embeddings_index=graph_data.node_to_embeddings,
             variable_embeddings_ids=variable_embedding_ids,
             bin_embedding_ids=cont_bin_embedding_ids).to(self.device)
@@ -1205,7 +1217,7 @@ class Embedder(BaseEstimator, ClassifierMixin):
         # Init GraphAutoencoder model.
         self.model = GraphAutoencoder(num_embeddings=num_embeddings, 
                                       embedding_dim=self.embedding_dimension, 
-                                      encoder_layer=self.layer_type,
+                                      encoder_layer=self._encoder_layer(),
                                       node_to_embeddings_index=graph_data.node_to_embeddings,
                                       variable_embeddings_ids=variable_embeddings_ids,
                                       bin_embedding_ids=bin_embedding_ids).to(self.device)

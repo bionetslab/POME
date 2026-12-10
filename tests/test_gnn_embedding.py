@@ -961,3 +961,38 @@ def test_memory_mode_checkpoint_roundtrip(tmp_path):
     e.fit(example_df)
     loaded = joblib.load(tmp_path / "mem_epoch_9.joblib")
     assert loaded.efficient == "memory" and 0 <= loaded._auc <= 1
+
+
+# ---------------------------------------------------------------------------- GNN layer type
+
+def test_default_layer_type_depends_on_imputation():
+    assert Embedder()._encoder_layer() == "GAT"
+    assert Embedder(enable_imputation=True)._encoder_layer() == "SAGE"
+    assert Embedder(enable_imputation=True, layer_type="gat")._encoder_layer() == "GAT"
+    with pytest.raises(ValueError):
+        Embedder(layer_type="GIN")._encoder_layer()
+
+
+@pytest.mark.parametrize("layer_type", ["GAT", "GCN", "SAGE"])
+def test_layer_types_fit_impute_and_transform(layer_type):
+    from torch_geometric.nn import GATConv, GCNConv, SAGEConv
+    make_deterministic(0)
+    e = Embedder(epochs=20, na_encoding=NA_ENCODING, embedding_dimension=DIMENSION,
+                 device=DEVICE, layer_type=layer_type, enable_imputation=True)
+    e.fit(example_df)
+    conv = {"GAT": GATConv, "GCN": GCNConv, "SAGE": SAGEConv}[layer_type]
+    assert all(isinstance(c, conv) for c in e.model.encoder.convs)
+    assert np.isfinite(e.get_embeddings()[0].values).all()
+    imputed = e.impute_all(na_value=NA_ENCODING)
+    assert not (imputed.values == NA_ENCODING).any()
+    new = e.transform(example_df[SAMPLE_COLS[:3] + ["type"]])
+    assert np.isfinite(new.values).all()
+
+
+def test_imputation_default_uses_sage():
+    from torch_geometric.nn import SAGEConv
+    make_deterministic(0)
+    e = Embedder(epochs=5, na_encoding=NA_ENCODING, embedding_dimension=DIMENSION,
+                 device=DEVICE, enable_imputation=True)
+    e.fit(example_df)
+    assert all(isinstance(c, SAGEConv) for c in e.model.encoder.convs)

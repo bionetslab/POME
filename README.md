@@ -75,6 +75,7 @@ POME's Embedder class allows for the specification of the following parameters:
 - `embedding_dimension : int = 32`: Specifies the number of dimensions of the sample & variable embeddings learned by POME.
 - `epochs : int = None`: Number of training epochs. `None` uses the default budget of 2,000 epochs (transductive and inductive).
 - `device : str = "cpu"`: Specifies whether to train on CPU ("cpu") or GPU ("cuda").
+- `layer_type : str = None`: GNN layer of the encoder - `"GAT"`, `"GCN"` or `"SAGE"` (PyG defaults each; GraphSAGE with mean aggregation). `None` uses `"SAGE"` with `enable_imputation=True`, where it imputed best, and `"GAT"` otherwise, where it gave the best embeddings for unseen samples.
 
 ### Training stability
 POME trains so that repeated runs (different seeds) yield nearly identical embeddings. The encoding table is initialized from the spectral embedding of the bipartite sample-value graph (deterministic, from a degree-normalized SVD), and its sample and value rows stay fixed at this initialization. The variable encodings e_j are learned but anchored to their spectral initialization. The output geometry is anchored to its leading spectral components, and the learning rate decays to zero.
@@ -91,7 +92,7 @@ POME trains so that repeated runs (different seeds) yield nearly identical embed
 - `bins_per_continuous : int = 15`: Number of bins per continuous variable. With `"z"` discretization, only 3, 7, 11 and 15 are supported; other values raise.
 
 ### Imputation
-- `enable_imputation : bool = False`: Set this to true if you want to use POME for imputation after training. It has to be set at construction time.
+- `enable_imputation : bool = False`: Set this to true if you want to use POME for imputation after training. It has to be set at construction time. It also switches the default encoder layer to GraphSAGE (`layer_type=None`).
 
 ### Inductive mode
 `transform()` works after any fit. With `inductive=True`, `fit()` first selects the number of training epochs by a sample-holdout cross-validation: the folds hold out whole samples, and every `cv_eval_every` epochs the held-out samples are embedded exactly like `transform()` does and scored by their link-prediction ROC-AUC (observed vs. alternative values of each variable), averaged over the folds. Classical early stopping on this AUC, smoothed by an exponential moving average, selects the epoch of the best smoothed AUC; the final model is then trained on all samples for that many epochs (`num_epochs`; the per-check AUCs are in `_cv_trace`). Among the label-free criteria we compared (held-out link loss or AUC, raw or smoothed; held-out effective rank; the train-vs-held-out effective-rank gap of POME ≤ 1.4; a shorter fixed budget; the full budget), this rule had the lowest downstream linear-probing regret on unseen samples (3 datasets, embedding sizes 16/32/64, 10 splits), although the best rules were close; its defaults were tuned there. The CV roughly adds the cost of training up to the stopping epoch once per fold.
