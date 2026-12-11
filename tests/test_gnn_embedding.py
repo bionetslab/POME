@@ -77,6 +77,14 @@ def test_imputation():
     assert len(imputed_df.columns)==len(example_df.columns)-1
     assert len(imputed_df.index)==len(example_df.index)
     assert (imputed_df==NA_ENCODING).sum().sum()==0
+
+    # impute_all builds its columns without per-sample table copies; every column must equal
+    # what impute_sample returns for that sample, and impute_sample leaves other columns as is.
+    for sample in list(imputed_df.columns)[:5]:
+        single = embedder.impute_sample(sample, na_value=NA_ENCODING)
+        pd.testing.assert_series_equal(single[sample], imputed_df[sample])
+        others = [c for c in single.columns if c != sample]
+        pd.testing.assert_frame_equal(single[others], embedder._X[others])
     
 def test_deterministic():
     seed = 42
@@ -636,7 +644,9 @@ def test_all_negatives_loss_is_expectation_of_sampled_loss():
     import torch.nn.functional as F
     from pome.models import GraphAutoencoder
     make_deterministic(0)
-    e = Embedder(embedding_dimension=8, epochs=1, na_encoding=NA_ENCODING, negatives="all")
+    # efficient="runtime": the expectation below is built from its per-pair negative tensors.
+    e = Embedder(embedding_dimension=8, epochs=1, na_encoding=NA_ENCODING, negatives="all",
+                 efficient="runtime")
     out = e.data_to_graph(example_df, dtype_col="type", ignore_na=NA_ENCODING, keep_na=[])
     graph, neg = out[1], out[6]
     model = GraphAutoencoder(int(graph.node_to_embeddings.max()) + 1, 8, "GAT",
@@ -863,7 +873,8 @@ def _negative_pools(df, keep_na=()):
 
 
 def test_efficient_validated():
-    assert Embedder().efficient == "runtime"
+    assert Embedder().efficient == "memory"
+    assert Embedder(efficient="runtime").efficient == "runtime"
     assert Embedder(efficient="memory").efficient == "memory"
     with pytest.raises(ValueError):
         Embedder(efficient="fast")

@@ -51,7 +51,7 @@ class Embedder(BaseEstimator, ClassifierMixin):
                  regressor_weight_decay : float = 1e-4,
                  lr_schedule : str = "cosine",
                  negatives : str = "sampled",
-                 efficient : str = "runtime",
+                 efficient : str = "memory",
                  variable_anchor_weight : float = 0.1,
                  gram_anchor_weight : float = 10.0,
                  gram_reference_components : int = 8,
@@ -117,13 +117,16 @@ class Embedder(BaseEstimator, ClassifierMixin):
         if negatives not in ("sampled", "all"):
             raise ValueError("negatives must be 'sampled' or 'all'.")
         self.negatives = negatives
-        # Runtime/memory trade-off of the negative sampling; both give identical fits on CPU.
-        # "runtime" (default): every pair's alternative values are materialized as their own
-        # tensor and the random negative indices of all epochs are drawn up front, an
-        # (epochs x #pairs) tensor. "memory": a compact pool (utils.NegativeSampler) stores per
-        # pair only its sample, variable and number of alternatives; the indices are drawn epoch
-        # by epoch from the same RNG stream (identical draws on CPU; on CUDA the draws differ
-        # from "runtime" but follow the same distribution) and negative edges are built on the fly.
+        # Storage of the negative sampling; both give identical fits on CPU.
+        # "memory" (default): a compact pool (utils.NegativeSampler) stores per pair only its
+        # sample, variable and number of alternatives; the random indices are drawn epoch by
+        # epoch and negative edges are built on the fly. "runtime" (default up to Dec 2026):
+        # every pair's alternative values are materialized as their own tensor and the indices
+        # of all epochs are drawn up front, an (epochs x #pairs) int64 tensor (16 KB per
+        # observed entry at 2000 epochs). Despite its name it is the slower one: building the
+        # per-pair tensors costs ~30 us per observed entry. On CPU both draw the same indices;
+        # on CUDA the draws differ from the second epoch on (same distribution), so "runtime"
+        # is needed only to reproduce earlier GPU fits exactly.
         if efficient not in ("runtime", "memory"):
             raise ValueError("efficient must be 'runtime' or 'memory'.")
         self.efficient = efficient
@@ -375,11 +378,10 @@ class Embedder(BaseEstimator, ClassifierMixin):
             raise ValueError("Embedder object has not been initialized with enable_imputation=True. Please re-train.")
         
         samples = list(self._discretized_data.columns)
-        aggregated_df = pd.DataFrame(index=self._X.index)
-        for sample in samples:
-            imputed_sample_df = self.impute_sample(sample, na_value)
-            aggregated_df[sample] = imputed_sample_df[sample]
-        return aggregated_df
+        # One imputed column per sample; no copy of the whole table per sample (was quadratic in
+        # the number of samples) and no column-by-column insertion into a growing frame.
+        columns = {sample: self._impute_column(sample, na_value) for sample in samples}
+        return pd.DataFrame(columns, index=self._X.index)
     
     def impute_sample(self, sample_colum : str, na_value : float):
         """Impute missing values for given sample in dataframe based on fitted node embeddings.
@@ -390,8 +392,14 @@ class Embedder(BaseEstimator, ClassifierMixin):
         """
         if not self.enable_imputation:
             raise ValueError("Embedder object was created without imputation setup. Please reinstantiate Embedder object with enable_imputation=True.")
-        
+
         imputed_df = self._X.copy()
+        imputed_df[sample_colum] = self._impute_column(sample_colum, na_value)
+        return imputed_df
+
+    def _impute_column(self, sample_colum, na_value):
+        """The given sample's column of the data with its missing values imputed (a copy)."""
+        imputed_col = self._X[sample_colum].copy()
         # Extract all positions (i.e. variables) in given sample that possess this missing value.
         impute_variables = self._discretized_data.index[self._discretized_data[sample_colum] == na_value].tolist()
         
@@ -402,10 +410,10 @@ class Embedder(BaseEstimator, ClassifierMixin):
             if variable in self._cont_vars:
                 if (hasattr(self, "_value_regressor")
                         and variable in self._reg_target_stats):
-                    imputed_df.loc[variable, sample_colum] = self._regress_value(
+                    imputed_col.loc[variable] = self._regress_value(
                         variable, sample_colum)
                 else:
-                    imputed_df.loc[variable, sample_colum] = self._observed_mean(variable)
+                    imputed_col.loc[variable] = self._observed_mean(variable)
                 continue
 
             # Categorical variables: pick the category whose value node the decoder scores most
@@ -432,9 +440,9 @@ class Embedder(BaseEstimator, ClassifierMixin):
             # Find category with highest similarity and extract its value.
             best_idx = torch.argmax(similarities).item()
             closest_value = potential_categories[best_idx]
-            imputed_df.loc[variable, sample_colum] = float(closest_value.split("=")[1])
+            imputed_col.loc[variable] = float(closest_value.split("=")[1])
 
-        return imputed_df
+        return imputed_col
 
     def _observed_mean(self, variable):
         """Observed (non-missing) mean of a continuous variable; NaN if never observed.
@@ -480,8 +488,8 @@ class Embedder(BaseEstimator, ClassifierMixin):
                                    in-vocabulary value of the sample.
         """
         pairs = []
-        for var in input_data.index:
-            raw = input_data.loc[var, sample]
+        # One column read instead of a .loc lookup per cell (same scalars, see data_to_graph).
+        for var, raw in zip(input_data.index, input_data[sample]._values):
             if pd.isna(raw):
                 raise ValueError("Actual NA entry detected in input dataframe.")
             value = float(raw)
@@ -1309,9 +1317,15 @@ class Embedder(BaseEstimator, ClassifierMixin):
         cat_bin_counter = self.bins_per_continuous + num_samples + num_variables + len(keep_na)
         cat_bins_to_embeddings = dict()
 
-        for var in data.index:
-            for sample in samples:
-                value = data.loc[var, sample]
+        # Column arrays read once instead of one data.loc[var, sample] lookup per cell (pandas
+        # overhead of ~10 us each). Series._values is what .loc returns its scalar from, so the
+        # values are the very same objects (same type, hence the same value labels).
+        column_values = [data[sample]._values for sample in samples]
+        continuous_set = set(continuous_vars)
+        for row, var in enumerate(data.index):
+            is_continuous = var in continuous_set
+            for sample, column in zip(samples, column_values):
+                value = column[row]
                 if value == ignore_na:
                     continue
 
@@ -1336,7 +1350,7 @@ class Embedder(BaseEstimator, ClassifierMixin):
                 # Save node-to-embedding relationship for value nodes.
                 if value in keep_na:
                     node_to_embeddings[value_node_id] = [variable_to_embeddings[var], na_bin_to_embeddings[value]]
-                elif var in continuous_vars:
+                elif is_continuous:
                     node_to_embeddings[value_node_id] = [variable_to_embeddings[var], cont_bin_to_embeddings[value]]
                 else:
                     if value_label in cat_bins_to_embeddings:
@@ -1368,7 +1382,7 @@ class Embedder(BaseEstimator, ClassifierMixin):
 
         # Precompute all potential negative edges to later draw from. For each sample-variable pair that we have a
         # positive ege, we also record all possible negative edges (i.e. not for NA values).
-        if getattr(self, "efficient", "runtime") == "memory":
+        if getattr(self, "efficient", "runtime") == "memory":  # "runtime" for pickles from before the option existed
             # Compact pool instead of one tensor per pair (see utils.NegativeSampler).
             neg_edges_per_pair = NegativeSampler.from_pairs(
                 positive_edge_pairs, var_value_dict, sample_node_ids, value_node_ids)

@@ -8,6 +8,7 @@ def link_similarity(embeddings, edge_index, decoder_model=None):
     return decoder_model(embeddings, edge_index)
 
 
+@torch.no_grad()  # evaluation only: no autograd graph over all scored edges (same values)
 def compute_roc(graph_data, neg_edges_per_pair, node_embeddings, decoder_model):
 
     device = node_embeddings.device

@@ -84,6 +84,7 @@ POME trains so that repeated runs (different seeds) yield nearly identical embed
 - `gram_reference_components : int = 8`: Number of leading spectral components forming that reference (`None` = all `embedding_dimension` components). Few components keep the dominant group structure and thus cluster separation.
 - `lr_schedule : str = "cosine"`: Learning-rate schedule - `"cosine"` or `"linear"` decay to zero, or `"constant"` (POME ≤ 1.2).
 - `negatives : str = "sampled"`: Negatives of the link-prediction loss - one sampled alternative value per positive pair and epoch (`"sampled"`), or all alternative values with equal weight (`"all"`, deterministic loss).
+- `efficient : str = "memory"`: Storage of the negative edges. `"memory"` (default) builds them per epoch from a compact pool; `"runtime"` precomputes them for all epochs, which needs about 3.4x more GPU memory and is slower. Both give identical fits on CPU; on GPU the random negatives differ, so use `"runtime"` only to reproduce GPU fits made with POME before December 2026.
 
 ### Data handling
 - `type_column : str = "type"`: Name of the column storing the variable types.
