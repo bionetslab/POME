@@ -539,22 +539,22 @@ def test_inductive_early_stopping_selects_and_trains_epochs():
     assert trace["val_auc"].between(0, 1).all() and trace["epoch"].max() <= 60
     make_deterministic(42)
     plain = Embedder(epochs=sel, na_encoding=NA_ENCODING, embedding_dimension=DIMENSION,
-                     device=DEVICE)
+                     device=DEVICE, layer_type="GAT")
     plain.fit(example_df)
     assert np.array_equal(ind.get_embeddings()[0].to_numpy(), plain.get_embeddings()[0].to_numpy())
     assert ind.transform(example_df[SAMPLE_COLS[-2:] + ["type"]]).shape == (2, DIMENSION)
 
 
 def test_inductive_without_early_stopping_trains_full_budget():
-    # early_stopping=False: inductive=True only changes the default budget, so with the same epochs
-    # and seed it trains exactly like a plain fit.
+    # early_stopping=False: inductive=True only changes the default budget and layer (GAT), so with
+    # the same epochs, layer and seed it trains exactly like a plain fit.
     def fit(**kw):
         make_deterministic(42)
         e = Embedder(epochs=20, na_encoding=NA_ENCODING, embedding_dimension=DIMENSION,
                      device=DEVICE, **kw)
         e.fit(example_df)
         return e
-    ind, plain = fit(inductive=True, early_stopping=False), fit()
+    ind, plain = fit(inductive=True, early_stopping=False), fit(layer_type="GAT")
     assert ind.num_epochs == 20 and not hasattr(ind, "_cv_trace")
     assert np.array_equal(ind.get_embeddings()[0].to_numpy(), plain.get_embeddings()[0].to_numpy())
     assert ind.transform(example_df[SAMPLE_COLS[-2:] + ["type"]]).shape == (2, DIMENSION)
@@ -976,10 +976,13 @@ def test_memory_mode_checkpoint_roundtrip(tmp_path):
 
 # ---------------------------------------------------------------------------- GNN layer type
 
-def test_default_layer_type_depends_on_imputation():
-    assert Embedder()._encoder_layer() == "GAT"
+def test_default_layer_type_depends_on_inductive():
+    assert Embedder()._encoder_layer() == "SAGE"
     assert Embedder(enable_imputation=True)._encoder_layer() == "SAGE"
-    assert Embedder(enable_imputation=True, layer_type="gat")._encoder_layer() == "GAT"
+    assert Embedder(inductive=True)._encoder_layer() == "GAT"
+    assert Embedder(inductive=True, enable_imputation=True)._encoder_layer() == "GAT"
+    assert Embedder(layer_type="gat")._encoder_layer() == "GAT"
+    assert Embedder(inductive=True, layer_type="sage")._encoder_layer() == "SAGE"
     with pytest.raises(ValueError):
         Embedder(layer_type="GIN")._encoder_layer()
 

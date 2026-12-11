@@ -72,9 +72,9 @@ class Embedder(BaseEstimator, ClassifierMixin):
         self.epochs = epochs
         self.device = device
         self.lr = lr
-        # GNN layer of the encoder: "GAT", "GCN" or "SAGE". None (default) = "SAGE" with
-        # enable_imputation=True (best imputation in our ablation) and "GAT" otherwise (best
-        # embeddings for unseen samples). Resolved by `_encoder_layer()`.
+        # GNN layer of the encoder: "GAT", "GCN" or "SAGE". None (default) = "GAT" with
+        # inductive=True (best embeddings for unseen samples in our ablation) and "SAGE" otherwise
+        # (transductive embedding and imputation). Resolved by `_encoder_layer()`.
         self.layer_type = layer_type
         self.model = None
         self.type_column = type_column
@@ -214,7 +214,7 @@ class Embedder(BaseEstimator, ClassifierMixin):
             if layer not in ("GAT", "GCN", "SAGE"):
                 raise ValueError(f"Unknown layer_type: {self.layer_type}. Choose from ['GAT', 'GCN', 'SAGE'] or None.")
             return layer
-        return "SAGE" if self.enable_imputation else "GAT"
+        return "GAT" if self.inductive else "SAGE"
 
     def fit(self, X, y=None):
         """Sklearn-based fit method for given tabular df.
