@@ -9,23 +9,17 @@ def link_similarity(embeddings, edge_index, decoder_model=None):
 
 
 @torch.no_grad()  # evaluation only: no autograd graph over all scored edges (same values)
-def compute_roc(graph_data, neg_edges_per_pair, node_embeddings, decoder_model):
-
+def compute_roc(graph_data, negatives, node_embeddings, decoder_model):
+    """Link-prediction ROC-AUC and AP of all positive edges vs. all negatives of a NegativeSampler."""
     device = node_embeddings.device
     pos_edge_index = graph_data.unique_edges.to(device)
 
-    # Compute link probabilities using dot-product.
+    # Link probabilities of the positives, then of the negatives chunk by chunk (pair order).
     pos_scores = link_similarity(node_embeddings, pos_edge_index, decoder_model=decoder_model)
-    if isinstance(neg_edges_per_pair, NegativeSampler):
-        # efficient="memory": generate and score the negatives chunk by chunk (pair order).
-        neg_scores = torch.cat([
-            link_similarity(node_embeddings, chunk.to(device), decoder_model=decoder_model).reshape(-1)
-            for chunk in neg_edges_per_pair.chunks()])
-    else:
-        # Sample negative edges running between nodes of group 0 and 1.
-        neg_edge_index = torch.cat(neg_edges_per_pair, dim=1).to(device)
-        neg_scores = link_similarity(node_embeddings, neg_edge_index, decoder_model=decoder_model)
-    
+    neg_scores = torch.cat([
+        link_similarity(node_embeddings, chunk.to(device), decoder_model=decoder_model).reshape(-1)
+        for chunk in negatives.chunks()])
+
     # Merge scores and labels for ROC computation using decoder-based similarity.
     y_true = torch.cat([torch.ones(pos_scores.size(0)), torch.zeros(neg_scores.size(0))]).detach()
     y_pred = torch.cat([pos_scores, neg_scores]).detach()
@@ -195,39 +189,15 @@ def bin_column_non_linear(column, K, true_missing, keep_nas):
     
     return binned_full.astype("float64")
 
-def repeat_pad_to_max_cols(tensor_list):
-    max_cols = max(t.size(1) for t in tensor_list)
-    padded_list = []
-
-    for t in tensor_list:
-        n_rows, n_cols = t.shape
-
-        if n_cols == max_cols:
-            padded_list.append(t)
-            continue
-
-        # Repeat columns cyclically to cover max_cols
-        n_repeats = (max_cols + n_cols - 1) // n_cols  # ceiling division
-        repeated = t.repeat(1, n_repeats)[:, :max_cols]  # repeat along columns
-
-        padded_list.append(repeated)
-
-    return torch.stack(padded_list)  # shape: (B, 2, max_cols)
-
-
-
 class NegativeSampler:
-    """Compact negative-edge pool for ``efficient="memory"``.
+    """Compact negative-edge pool of the link-prediction loss.
 
     Stores, per positive sample-variable pair with at least one alternative value, only the sample
     node, the variable, the slot of the positive value in the variable's candidate list and the
     number of alternatives, plus one (variables x values) table of candidate value nodes. Negative
-    edges are generated on demand instead of being materialized per pair.
-
-    It reproduces ``efficient="runtime"`` exactly: pair order, candidate order (the iteration
-    order of ``var_value_dict[var]``) and the column chosen for a random index ``r`` in
-    ``[0, max_cols)`` (``r mod #alternatives``, i.e. the cyclic padding of
-    ``repeat_pad_to_max_cols``) are the same.
+    edges are generated on demand instead of being materialized per pair. A random index ``r`` in
+    ``[0, max_cols)`` selects alternative ``r mod #alternatives`` of a pair (candidate order: the
+    iteration order of ``var_value_dict[var]``).
     """
 
     def __init__(self, sample_ids, var_ids, pos_slots, num_cands, value_table):
@@ -239,10 +209,10 @@ class NegativeSampler:
 
     @classmethod
     def from_pairs(cls, positive_edge_pairs, var_value_dict, sample_node_ids, value_node_ids):
-        """Build the pool from data_to_graph's positive pairs (same order as its pair dict)."""
+        """Build the pool from data_to_graph's positive pairs (kept in their order)."""
         var_rows, var_slots, table = {}, {}, []
         for var, values in var_value_dict.items():
-            # Same iteration order of the set as in the per-pair construction.
+            # Candidates in the iteration order of the set.
             labels = [label for label, is_not_na in values if is_not_na]
             var_rows[var] = len(table)
             var_slots[var] = {label: i for i, label in enumerate(labels)}

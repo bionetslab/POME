@@ -12,7 +12,7 @@ from sklearn.model_selection import KFold
 from sklearn.metrics import roc_auc_score
 import joblib
 from pome.models import GraphAutoencoder, ValueRegressor
-from pome.utils import EarlyStopping, spectral_encoding_table, spectral_sample_embedding, gram_discrepancy, compute_roc, repeat_pad_to_max_cols, NegativeSampler, bin_column_non_linear, bin_column_with_na_adjusted, signed_power_bins, get_zscore_bins
+from pome.utils import EarlyStopping, spectral_encoding_table, spectral_sample_embedding, gram_discrepancy, compute_roc, NegativeSampler, bin_column_non_linear, bin_column_with_na_adjusted, signed_power_bins, get_zscore_bins
 
 def make_deterministic(seed=42):
     # 1. Basic seeding
@@ -51,7 +51,6 @@ class Embedder(BaseEstimator, ClassifierMixin):
                  regressor_weight_decay : float = 1e-4,
                  lr_schedule : str = "cosine",
                  negatives : str = "sampled",
-                 efficient : str = "memory",
                  variable_anchor_weight : float = 0.1,
                  gram_anchor_weight : float = 10.0,
                  gram_reference_components : int = 8,
@@ -117,19 +116,6 @@ class Embedder(BaseEstimator, ClassifierMixin):
         if negatives not in ("sampled", "all"):
             raise ValueError("negatives must be 'sampled' or 'all'.")
         self.negatives = negatives
-        # Storage of the negative sampling; both give identical fits on CPU.
-        # "memory" (default): a compact pool (utils.NegativeSampler) stores per pair only its
-        # sample, variable and number of alternatives; the random indices are drawn epoch by
-        # epoch and negative edges are built on the fly. "runtime" (default up to Dec 2026):
-        # every pair's alternative values are materialized as their own tensor and the indices
-        # of all epochs are drawn up front, an (epochs x #pairs) int64 tensor (16 KB per
-        # observed entry at 2000 epochs). Despite its name it is the slower one: building the
-        # per-pair tensors costs ~30 us per observed entry. On CPU both draw the same indices;
-        # on CUDA the draws differ from the second epoch on (same distribution), so "runtime"
-        # is needed only to reproduce earlier GPU fits exactly.
-        if efficient not in ("runtime", "memory"):
-            raise ValueError("efficient must be 'runtime' or 'memory'.")
-        self.efficient = efficient
         # Encoding table. Each node's input feature is normalize(e_a + e_b) over table rows (samples:
         # their own row; value nodes: variable row e_j + value row e_v, with e_v a category, numeric
         # bin or NA code). The table is initialized from the spectral embedding (degree-normalized
@@ -848,7 +834,6 @@ class Embedder(BaseEstimator, ClassifierMixin):
             informative_nas=self.informative_nas,
             discretization_type=self.discretization_type,
             negatives=self.negatives,
-            efficient=self.efficient,
             variable_anchor_weight=self.variable_anchor_weight,
             gram_anchor_weight=self.gram_anchor_weight,
             gram_reference_components=self.gram_reference_components,
@@ -948,18 +933,8 @@ class Embedder(BaseEstimator, ClassifierMixin):
 
     @staticmethod
     def _has_negatives(negatives):
-        """Whether a negative pool (pair dict or NegativeSampler) holds any negative edge."""
-        if isinstance(negatives, NegativeSampler):
-            return negatives.num_pairs > 0
-        return any(v.numel() > 0 for v in negatives.values())
-
-    def _negative_edge_chunks(self):
-        """All negative edges of the fit for compute_roc: the per-pair tensors ("runtime") or the
-        NegativeSampler itself ("memory"; scored chunk by chunk)."""
-        negatives = self._neg_edges_per_pair
-        if isinstance(negatives, NegativeSampler):
-            return negatives
-        return [val for _, val in negatives.items()]
+        """Whether a negative pool (NegativeSampler) holds any negative edge."""
+        return negatives.num_pairs > 0
 
     def _move_self_tensors(self, device):
         """Move all tensor-like attributes of self to given device."""
@@ -967,67 +942,29 @@ class Embedder(BaseEstimator, ClassifierMixin):
             if hasattr(value, "to") and callable(value.to):
                 self.__dict__[name] = value.to(device)
 
-    def _prepare_training_tensors(self, neg_edges_per_pair, graph_data, num_epochs, generator=None):
-        """Build the negative-edge pool, pre-sampled negative indices, and BCE labels for training.
+    def _prepare_training_tensors(self, sampler, graph_data, num_epochs, generator=None):
+        """Negative-edge pool and BCE labels for training. Used by train_gnn and the CV folds.
 
-        Used by train_gnn. Moves graph tensors onto self.device in place. When `generator` is given,
-        negative index sampling draws from it instead of the global RNG.
-
-        With ``negatives="sampled"`` one negative per positive pair is drawn per epoch (indices
-        pre-sampled for all epochs). With ``negatives="all"`` every alternative value of each pair is
-        scored every epoch, weighted 1/(#alternatives of the pair), and the loss is normalized by
-        (#positives + #pairs) -- exactly the expectation of the sampled loss, but deterministic.
+        Moves graph tensors and the NegativeSampler onto self.device in place. With
+        ``negatives="sampled"`` only the compact sampler is kept: one negative per positive pair is
+        drawn in _train_epoch, epoch by epoch, from `generator` (global RNG if None). With
+        ``negatives="all"`` every alternative value of each pair is scored every epoch, weighted
+        1/(#alternatives of the pair), and the loss is normalized by (#positives + #pairs) --
+        exactly the expectation of the sampled loss, but deterministic. `num_epochs` is unused
+        (negatives are no longer pre-drawn for all epochs) and kept for the callers' signature.
 
         Returns:
             dict of training tensors consumed by ``_train_epoch``.
         """
         graph_data.edge_index = graph_data.edge_index.to(self.device)
         graph_data.unique_edges = graph_data.unique_edges.to(self.device)
-        num_pos = graph_data.unique_edges.size(1)
-        if isinstance(neg_edges_per_pair, NegativeSampler):
-            return self._prepare_memory_tensors(neg_edges_per_pair, graph_data.unique_edges, generator)
-        neg_edges_list = [val for _, val in neg_edges_per_pair.items() if val.numel() > 0]
-        B = len(neg_edges_list)
-
-        if self.negatives == "all":
-            neg_edge_index = torch.cat(neg_edges_list, dim=1).to(self.device)
-            neg_weights = torch.cat([
-                torch.full((t.size(1),), 1.0 / t.size(1)) for t in neg_edges_list]).to(self.device)
-            pos_neg_combined = torch.cat([graph_data.unique_edges, neg_edge_index], dim=1)
-            labels = torch.cat([torch.ones(num_pos, device=self.device),
-                                torch.zeros(neg_edge_index.size(1), device=self.device)])
-            weights = torch.cat([torch.ones(num_pos, device=self.device), neg_weights])
-            return {"mode": "all", "pos_neg_combined": pos_neg_combined, "labels": labels,
-                    "weights": weights, "norm": float(num_pos + B)}
-
-        neg_edges_tensor = repeat_pad_to_max_cols(neg_edges_list).to(self.device)
-        _, _, max_cols = neg_edges_tensor.shape
-
-        # Pre-generate all random negative-column indices for all epochs at once. Shape: (num_epochs, B)
-        all_rand_indices = torch.randint(
-            0, max_cols, (num_epochs, B), device=self.device, generator=generator)
-
-        # Pre-allocate labels (ones for positives, zeros for the B sampled negatives).
-        pos_labels = torch.ones(num_pos, device=self.device)
-        neg_labels = torch.zeros(B, device=self.device)
-        combined_labels = torch.cat([pos_labels, neg_labels], dim=0)
-
-        return {"mode": "sampled", "neg_edges_tensor": neg_edges_tensor,
-                "all_rand_indices": all_rand_indices, "labels": combined_labels, "B": B}
-
-    def _prepare_memory_tensors(self, sampler, unique_edges, generator=None):
-        """``efficient="memory"`` counterpart of _prepare_training_tensors.
-
-        Keeps only the compact NegativeSampler; the random indices are drawn in _train_epoch, one
-        epoch at a time, from the same generator (global RNG if None) and with the same shape per
-        epoch as the rows of the up-front draw of "runtime" -- the same numbers on CPU.
-        """
+        unique_edges = graph_data.unique_edges
         sampler.to(self.device)
         num_pos = unique_edges.size(1)
         B = sampler.num_pairs
         if self.negatives == "all":
             neg_edge_index = sampler.all_negatives()
-            # 1/n in double, then float32: the same values as torch.full((n,), 1.0 / n) in "runtime".
+            # 1/n computed in double, then float32.
             neg_weights = torch.repeat_interleave(
                 (1.0 / sampler.num_cands.double()).float(), sampler.num_cands)
             pos_neg_combined = torch.cat([unique_edges, neg_edge_index], dim=1)
@@ -1038,7 +975,7 @@ class Embedder(BaseEstimator, ClassifierMixin):
                     "weights": weights, "norm": float(num_pos + B)}
         combined_labels = torch.cat([torch.ones(num_pos, device=self.device),
                                      torch.zeros(B, device=self.device)], dim=0)
-        return {"mode": "sampled_memory", "sampler": sampler, "max_cols": sampler.max_cols,
+        return {"mode": "sampled", "sampler": sampler, "max_cols": sampler.max_cols,
                 "generator": generator, "labels": combined_labels, "B": B}
 
     def _train_epoch(self, autoencoder, optimizer, graph_data, tensors, epoch):
@@ -1055,15 +992,10 @@ class Embedder(BaseEstimator, ClassifierMixin):
         else:
             # --- PART 1: SAMPLING ---
             B = tensors["B"]
-            if tensors["mode"] == "sampled_memory":
-                # Draw this epoch's indices now (same stream as the up-front draw of "runtime").
-                current_indices = torch.randint(0, tensors["max_cols"], (B,), device=self.device,
-                                                generator=tensors["generator"])
-                neg_edge_index = tensors["sampler"].sample(current_indices)
-            else:
-                current_indices = tensors["all_rand_indices"][epoch]
-                neg_edge_index = tensors["neg_edges_tensor"][
-                    torch.arange(B, device=self.device), :, current_indices].T
+            # One random alternative value per positive pair, drawn for this epoch only.
+            current_indices = torch.randint(0, tensors["max_cols"], (B,), device=self.device,
+                                            generator=tensors["generator"])
+            neg_edge_index = tensors["sampler"].sample(current_indices)
             pos_neg_combined = torch.cat([graph_data.unique_edges, neg_edge_index], dim=1)
 
             # --- PART 2: FORWARD PASS ---
@@ -1166,7 +1098,7 @@ class Embedder(BaseEstimator, ClassifierMixin):
 
                 # Save checkpoint
                 save_path = os.path.join(self.output_path, f"{self.file_name}_epoch_{epoch}.joblib")
-                auc, ap = compute_roc(graph_data, self._negative_edge_chunks(), self._all_embeddings, self._fitted_decoder)
+                auc, ap = compute_roc(graph_data, self._neg_edges_per_pair, self._all_embeddings, self._fitted_decoder)
                 self._auc = auc
                 self._ap = ap
                 joblib.dump(self, save_path)
@@ -1248,7 +1180,7 @@ class Embedder(BaseEstimator, ClassifierMixin):
         node_embeddings = node_embeddings.to('cpu')
         variable_embeddings = variable_embeddings.to('cpu')
         bin_embeddings = bin_embeddings.to('cpu')
-        auc, ap = compute_roc(graph_data, self._negative_edge_chunks(), node_embeddings, fitted_decoder)
+        auc, ap = compute_roc(graph_data, self._neg_edges_per_pair, node_embeddings, fitted_decoder)
 
         return node_embeddings, variable_embeddings, bin_embeddings, auc, ap
 
@@ -1380,24 +1312,11 @@ class Embedder(BaseEstimator, ClassifierMixin):
         graph_data.num_nodes = num_nodes
         graph_data.node_to_embeddings = node_to_embedding_tensor
 
-        # Precompute all potential negative edges to later draw from. For each sample-variable pair that we have a
-        # positive ege, we also record all possible negative edges (i.e. not for NA values).
-        if getattr(self, "efficient", "runtime") == "memory":  # "runtime" for pickles from before the option existed
-            # Compact pool instead of one tensor per pair (see utils.NegativeSampler).
-            neg_edges_per_pair = NegativeSampler.from_pairs(
-                positive_edge_pairs, var_value_dict, sample_node_ids, value_node_ids)
-            positive_edge_pairs = []
-        else:
-            neg_edges_per_pair = dict()
-        for var, sample, pos_value in positive_edge_pairs:
-            negative_edges = [[], []]
-            sample_id = sample_node_ids[sample]
-            for value, is_not_value_na in var_value_dict[var]:
-                value_id = value_node_ids[value]
-                if value != pos_value and is_not_value_na:
-                    negative_edges[0].append(sample_id)
-                    negative_edges[1].append(value_id)
-            neg_edges_per_pair[(sample, var, pos_value)] = (torch.tensor(negative_edges, dtype=torch.long, device=self.device))
+        # Negative-edge pool: for each positive sample-variable pair, its alternative non-NA values
+        # of the variable. Stored compactly (utils.NegativeSampler: per pair only its sample,
+        # variable and number of alternatives); negative edges are generated on demand.
+        neg_edges_per_pair = NegativeSampler.from_pairs(
+            positive_edge_pairs, var_value_dict, sample_node_ids, value_node_ids)
 
         data.drop(columns=[dtype_col], inplace=True)
         return (data, graph_data, num_variables, sample_node_ids, value_node_ids,

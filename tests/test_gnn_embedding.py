@@ -644,9 +644,8 @@ def test_all_negatives_loss_is_expectation_of_sampled_loss():
     import torch.nn.functional as F
     from pome.models import GraphAutoencoder
     make_deterministic(0)
-    # efficient="runtime": the expectation below is built from its per-pair negative tensors.
-    e = Embedder(embedding_dimension=8, epochs=1, na_encoding=NA_ENCODING, negatives="all",
-                 efficient="runtime")
+    # The expectation below is built from the per-pair negative tensors of the reference pool.
+    e = Embedder(embedding_dimension=8, epochs=1, na_encoding=NA_ENCODING, negatives="all")
     out = e.data_to_graph(example_df, dtype_col="type", ignore_na=NA_ENCODING, keep_na=[])
     graph, neg = out[1], out[6]
     model = GraphAutoencoder(int(graph.node_to_embeddings.max()) + 1, 8, "GAT",
@@ -658,7 +657,7 @@ def test_all_negatives_loss_is_expectation_of_sampled_loss():
                                           reduction="sum") / t_all["norm"]
         # Expectation of the sampled loss with a uniform choice among each pair's alternatives.
         pos = model(graph.edge_index, graph.unique_edges)
-        pairs = [t for t in neg.values() if t.numel() > 0]
+        pairs = [t for t in _reference_negative_pairs(example_df).values() if t.numel() > 0]
         neg_terms = [F.binary_cross_entropy(model(graph.edge_index, t), torch.zeros(t.size(1)))
                      for t in pairs]
         expected = (F.binary_cross_entropy(pos, torch.ones_like(pos), reduction="sum")
@@ -847,10 +846,11 @@ def test_gram_reference_components_selects_top_k():
 
 
 
-# ---------------------------------------------------------------- efficient="runtime" vs "memory"
+# ---------------------------------------------------------------- negative-edge pool
 #
-# efficient="memory" must reproduce efficient="runtime" exactly (on CPU): same negative pool, same
-# per-epoch negatives, same fitted model, same global RNG state afterwards.
+# The compact NegativeSampler is checked against a plain per-pair construction (one tensor of
+# alternative-value edges per positive pair, cyclically padded to the longest pair): POME built its
+# negatives this way, and drew all epochs' indices up front, until December 2026.
 
 INFORMATIVE_NA = -88.0
 
@@ -864,42 +864,52 @@ def _informative_na_df():
     return df
 
 
-def _negative_pools(df, keep_na=()):
-    runtime = Embedder(na_encoding=NA_ENCODING, efficient="runtime").data_to_graph(
+def _graph(df, keep_na=()):
+    return Embedder(na_encoding=NA_ENCODING).data_to_graph(
         df, dtype_col="type", ignore_na=NA_ENCODING, keep_na=list(keep_na))
-    memory = Embedder(na_encoding=NA_ENCODING, efficient="memory").data_to_graph(
-        df, dtype_col="type", ignore_na=NA_ENCODING, keep_na=list(keep_na))
-    return runtime, memory
 
 
-def test_efficient_validated():
-    assert Embedder().efficient == "memory"
-    assert Embedder(efficient="runtime").efficient == "runtime"
-    assert Embedder(efficient="memory").efficient == "memory"
-    with pytest.raises(ValueError):
-        Embedder(efficient="fast")
+def _reference_negative_pairs(df, keep_na=()):
+    """Per-pair negative edges, one (2, #alternatives) tensor per positive edge, in edge order.
+
+    Built from data_to_graph's positive edges and value dictionaries only (not from the sampler):
+    the alternatives of a pair are the variable's other non-NA values, in var_value_dict order.
+    """
+    out = _graph(df, keep_na)
+    graph, value_ids, var_value_dict = out[1], out[4], out[5]
+    label_of = {v: k for k, v in value_ids.items()}
+    var_of = {label: var for var, values in var_value_dict.items() for label, _ in values}
+    pairs = {}
+    for k, (sid, vid) in enumerate(graph.unique_edges.T.tolist()):
+        pos = label_of[vid]
+        var = var_of[pos]
+        cands = [value_ids[label] for label, is_not_na in var_value_dict[var]
+                 if is_not_na and label != pos]
+        pairs[k] = torch.tensor([[sid] * len(cands), cands], dtype=torch.long).reshape(2, -1)
+    return pairs
+
+
+def _repeat_pad_to_max_cols(tensors):
+    max_cols = max(t.size(1) for t in tensors)
+    return torch.stack([t.repeat(1, -(-max_cols // t.size(1)))[:, :max_cols] for t in tensors])
 
 
 @pytest.mark.parametrize("informative", [False, True])
-def test_memory_negative_pool_matches_runtime_pool(informative):
-    from pome.utils import NegativeSampler, repeat_pad_to_max_cols
+def test_negative_pool_matches_per_pair_reference(informative):
+    from pome.utils import NegativeSampler
     df, keep_na = (_informative_na_df(), [INFORMATIVE_NA]) if informative else (example_df, [])
-    runtime, memory = _negative_pools(df, keep_na)
-    pairs, sampler = runtime[6], memory[6]
-    assert isinstance(pairs, dict) and isinstance(sampler, NegativeSampler)
-    # Everything else data_to_graph returns is unchanged.
-    assert torch.equal(runtime[1].edge_index, memory[1].edge_index)
-    assert runtime[3] == memory[3] and runtime[4] == memory[4]
+    sampler = _graph(df, keep_na)[6]
+    assert isinstance(sampler, NegativeSampler)
+    nonempty = [t for t in _reference_negative_pairs(df, keep_na).values() if t.numel() > 0]
 
-    # All negatives, in the same pair order (the order compute_roc and negatives="all" see).
-    nonempty = [t for t in pairs.values() if t.numel() > 0]
+    # All negatives, in pair order (the order compute_roc and negatives="all" see).
     assert sampler.num_pairs == len(nonempty)
-    assert torch.equal(sampler.all_negatives(), torch.cat(list(pairs.values()), dim=1))
+    assert torch.equal(sampler.all_negatives(), torch.cat(nonempty, dim=1))
     assert torch.equal(torch.cat(list(sampler.chunks(max_negatives=7)), dim=1),
                        sampler.all_negatives())
 
-    # Same negative for every possible random index (incl. the cyclic padding of short pairs).
-    padded = repeat_pad_to_max_cols(nonempty)
+    # Random index r picks alternative r mod #alternatives (cyclic padding of short pairs).
+    padded = _repeat_pad_to_max_cols(nonempty)
     assert sampler.max_cols == padded.shape[2]
     rows = torch.arange(sampler.num_pairs)
     for r in range(sampler.max_cols):
@@ -907,71 +917,20 @@ def test_memory_negative_pool_matches_runtime_pool(informative):
         assert torch.equal(sampler.sample(idx), padded[rows, :, idx].T)
 
 
-def test_memory_mode_draws_negatives_per_epoch():
-    runtime, memory = _negative_pools(example_df)
-    epochs = 25
-    t_run = Embedder(efficient="runtime")._prepare_training_tensors(runtime[6], runtime[1], epochs)
-    t_mem = Embedder(efficient="memory")._prepare_training_tensors(memory[6], memory[1], epochs)
-    # Runtime pre-draws an (epochs x #pairs) index tensor; memory keeps no per-epoch state.
-    assert t_run["all_rand_indices"].shape == (epochs, t_run["B"])
-    assert "all_rand_indices" not in t_mem and "neg_edges_tensor" not in t_mem
-    assert torch.equal(t_run["labels"], t_mem["labels"])
+def test_sampled_negatives_are_drawn_per_epoch():
+    out = _graph(example_df)
+    t = Embedder()._prepare_training_tensors(out[6], out[1], 25)
+    # Only the compact pool is kept; no (epochs x #pairs) index tensor or per-pair edge tensor.
+    assert t["mode"] == "sampled" and t["B"] == out[6].num_pairs
+    assert "all_rand_indices" not in t and "neg_edges_tensor" not in t
 
 
-def _fit_pair(df=example_df, seed=7, **kw):
-    """Fit the same configuration with both efficient modes; return (runtime, memory, rng states)."""
-    fits, states = [], []
-    for efficient in ("runtime", "memory"):
-        make_deterministic(seed)
-        e = Embedder(**{"epochs": 30, **kw}, na_encoding=NA_ENCODING,
-                     embedding_dimension=DIMENSION, device=DEVICE, efficient=efficient)
-        e.fit(df)
-        fits.append(e)
-        states.append(torch.get_rng_state())
-    return fits[0], fits[1], states
-
-
-def _assert_identical_fits(a, b):
-    for x, y in zip(a.get_embeddings()[:3], b.get_embeddings()[:3]):
-        pd.testing.assert_frame_equal(x, y, check_exact=True)
-    for (name, p), (_, q) in zip(a.model.state_dict().items(), b.model.state_dict().items()):
-        assert torch.equal(p.cpu(), q.cpu()), name
-    assert a._auc == b._auc and a._ap == b._ap
-
-
-@pytest.mark.parametrize("negatives", ["sampled", "all"])
-def test_memory_fit_identical_to_runtime(negatives):
-    a, b, (s_a, s_b) = _fit_pair(negatives=negatives)
-    _assert_identical_fits(a, b)
-    # Global RNG left in the same state, so anything drawn after fit() is unaffected too.
-    assert torch.equal(s_a, s_b)
-
-
-def test_memory_fit_identical_to_runtime_with_informative_nas_and_imputation():
-    df = _informative_na_df()
-    a, b, _ = _fit_pair(df, informative_nas=[INFORMATIVE_NA], enable_imputation=True,
-                        discretization_type="nonlinear")
-    _assert_identical_fits(a, b)
-    pd.testing.assert_frame_equal(a.impute_all(na_value=NA_ENCODING),
-                                  b.impute_all(na_value=NA_ENCODING), check_exact=True)
-
-
-def test_memory_inductive_cv_identical_to_runtime():
-    a, b, _ = _fit_pair(epochs=40, inductive=True, cv_eval_every=5, stopping_patience=2)
-    assert a.num_epochs == b.num_epochs
-    pd.testing.assert_frame_equal(a._cv_trace, b._cv_trace, check_exact=True)
-    _assert_identical_fits(a, b)
-    new = example_df[SAMPLE_COLS[:3] + ["type"]]
-    pd.testing.assert_frame_equal(a.transform(new), b.transform(new), check_exact=True)
-
-
-def test_memory_mode_checkpoint_roundtrip(tmp_path):
+def test_checkpoint_roundtrip(tmp_path):
     e = Embedder(epochs=20, na_encoding=NA_ENCODING, embedding_dimension=DIMENSION, device=DEVICE,
-                 efficient="memory", file_name="mem", output_path=str(tmp_path),
-                 epoch_checkpoints=10)
+                 file_name="ckpt", output_path=str(tmp_path), epoch_checkpoints=10)
     e.fit(example_df)
-    loaded = joblib.load(tmp_path / "mem_epoch_9.joblib")
-    assert loaded.efficient == "memory" and 0 <= loaded._auc <= 1
+    loaded = joblib.load(tmp_path / "ckpt_epoch_9.joblib")
+    assert not hasattr(loaded, "efficient") and 0 <= loaded._auc <= 1
 
 
 # ---------------------------------------------------------------------------- GNN layer type
@@ -1010,3 +969,4 @@ def test_imputation_default_uses_sage():
                  device=DEVICE, enable_imputation=True)
     e.fit(example_df)
     assert all(isinstance(c, SAGEConv) for c in e.model.encoder.convs)
+

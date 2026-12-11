@@ -83,8 +83,7 @@ POME trains so that repeated runs (different seeds) yield nearly identical embed
 - `gram_anchor_weight : float = 10.0`: Weight of the penalty pulling the pairwise cosine similarities of the sample embeddings towards those of the spectral reference; `0` disables it.
 - `gram_reference_components : int = 8`: Number of leading spectral components forming that reference (`None` = all `embedding_dimension` components). Few components keep the dominant group structure and thus cluster separation.
 - `lr_schedule : str = "cosine"`: Learning-rate schedule - `"cosine"` or `"linear"` decay to zero, or `"constant"` (POME ≤ 1.2).
-- `negatives : str = "sampled"`: Negatives of the link-prediction loss - one sampled alternative value per positive pair and epoch (`"sampled"`), or all alternative values with equal weight (`"all"`, deterministic loss).
-- `efficient : str = "memory"`: Storage of the negative edges. `"memory"` (default) builds them per epoch from a compact pool; `"runtime"` precomputes them for all epochs, which needs about 3.4x more GPU memory and is slower. Both give identical fits on CPU; on GPU the random negatives differ, so use `"runtime"` only to reproduce GPU fits made with POME before December 2026.
+- `negatives : str = "sampled"`: Negatives of the link-prediction loss - one sampled alternative value per positive pair and epoch (`"sampled"`), or all alternative values with equal weight (`"all"`, deterministic loss). The sampled negatives are drawn epoch by epoch from a compact pool of each pair's alternatives. POME before December 2026 drew them for all epochs up front: CPU fits are identical, while on GPU the random negatives (and thus fits) differ from those of earlier versions.
 
 ### Data handling
 - `type_column : str = "type"`: Name of the column storing the variable types.
