@@ -13,7 +13,7 @@ dependencies = [
     "pandas",
     "scipy",
     "scikit-learn",
-    "torch",
+    "torch<2.16",  # torch 2.16 removed torch.jit.script, which torch-geometric 2.8.1 still uses
     "torch-geometric",
     "networkx"
 ]
