@@ -60,7 +60,7 @@ class Embedder(BaseEstimator, ClassifierMixin):
                  cv_eval_every : int = 10,
                  cv_seed : int = 42,
                  stopping_tol : float = 0.01,
-                 stopping_patience : int = 3,
+                 stopping_patience : int = 20,
                  stopping_smoothing : float = 0.3,
                  ):
         self.embedding_dimension=embedding_dimension
